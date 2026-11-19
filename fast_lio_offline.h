@@ -33,9 +33,26 @@ struct Config {
     double accel_scale{1.0};
     double voxel_size{0.5};
     double plane_threshold{0.0025};
-    double registration_voxel{0.15};
+    double registration_voxel{0.05};
     double blind{0.8};
     double max_range{60.0};
+    // Diagnostic switch until validated against a capture. Range error is
+    // projected onto the plane normal; angular error grows with range.
+    bool probabilistic_measurements{false};
+    // Experimental spatially bounded plane association; enable only after
+    // replaying the same raw observations against the legacy association.
+    bool bounded_plane_association{false};
+    // Isolated replay experiments. The existing launcher leaves both off.
+    bool manifold_prior{false};
+    bool sample_noise_covariance{false};
+    // Diagnostic alternative: fit a plane from nearby actual map returns.
+    // Zero preserves the existing adaptive-voxel map.
+    int nearest_plane_samples{0};
+    // Replay-only fixed-prior outer iterations: recompute intra-scan motion
+    // from the corrected end velocity and biases before registering again.
+    int redeskew_iterations{0};
+    double range_sigma{0.02};
+    double angle_sigma_rad{0.0008726646259971648}; // 0.05 degrees
     double gyro_noise{0.3};
     double accel_noise{0.5};
     double gyro_bias_noise{1e-4};
@@ -43,11 +60,16 @@ struct Config {
     int max_iterations{5};
     double map_half_extent{100.0};
     double map_slide_distance{8.0};
+    // An explicitly validated startup interval in the corrected IMU clock.
+    // No motion-threshold extrapolation beyond its recorded end is allowed.
+    std::int64_t stationary_begin_ns{};
+    std::int64_t stationary_end_ns{};
 };
 
 struct Result {
     bool usable{};
     bool lidar_corrected{};
+    bool stationary_locked{};
     Eigen::Matrix4d world_from_lidar{Eigen::Matrix4d::Identity()};
     std::vector<Eigen::Vector3f> deskewed_points;
     std::vector<MotionKnot> motion;

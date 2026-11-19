@@ -14,5 +14,5 @@ if exist "%VSROOT%\Common7\Tools\VsDevCmd.bat" (
 set "PATH=%CPP_DEPS_ROOT%\bin;%CPP_DEPS_ROOT%\Library\bin;%PATH%"
 rem A trailing backslash before a closing quote is treated as an escape by
 rem the Windows C runtime; append a dot to keep the source argument intact.
-cmake -S "%ROOT%." -B "%ROOT%build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCPP_DEPS_ROOT="%CPP_DEPS_ROOT%" -DPCL_DIR="%CPP_DEPS_ROOT%\cmake"
+cmake -S "%ROOT%." -B "%ROOT%build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="%ROOT%build" -DCPP_DEPS_ROOT="%CPP_DEPS_ROOT%" -DPCL_DIR="%CPP_DEPS_ROOT%\cmake"
 exit /b %ERRORLEVEL%

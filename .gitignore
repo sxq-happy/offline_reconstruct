@@ -1,0 +1,63 @@
+# Build products and local tool settings
+/build/
+/.vscode/
+__pycache__/
+*.py[cod]
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.log
+*.tmp
+*.part
+
+# Raw captures, generated point clouds and archives remain local.
+/offline_*/
+/capture_*/
+/glim_motion_capture_*/
+/reconstruction*/
+/*_data/
+/9.24/
+/bigta/
+/last/
+/one_all/
+/压缩机ply/
+*.ply
+*.pcd
+*.db3
+*.db3-shm
+*.db3-wal
+*.mcap
+*.bag
+*.vxf
+*.bin
+*.zip
+*.tar
+*.tar.gz
+*.7z
+
+# Historical experiments contain data and previous executable/source backups.
+/_*/
+/_*.py
+# Keep only the compatibility shims; upstream dependencies are obtained locally.
+!/_deps/
+/_deps/*
+!/_deps/btc_standalone/
+# These three existing diagnostic sources are referenced by CMake.
+!/_rgb_geometry_20261114/
+/_rgb_geometry_20261114/*
+!/_rgb_geometry_20261114/audit.cpp
+!/_trajectory_refine_20261114/
+/_trajectory_refine_20261114/*
+!/_trajectory_refine_20261114/replay_joint.cpp
+!/_edge_region_color_20261113/
+/_edge_region_color_20261113/*
+!/_edge_region_color_20261113/recolor.cpp
+
+# Local board download helper contains device credentials.
+/scripts/download_board_capture.py
+.env
+.env.*
+*.pem
+*.key

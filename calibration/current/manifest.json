@@ -1,0 +1,47 @@
+{
+  "scene": "scene11",
+  "source_scene": "scene11",
+  "output": "/home/pi/calib_ws/results/scene11_k3/run_20260907_155802_029738",
+  "source_result": "/home/pi/calib_ws/results/scene11_k3/run_20260907_155802_029738/single_calib_result.txt",
+  "record_sha256": "10a214fd8012228f5eee17e6b7d3df2b93a7e50bd245f0cdd7d910fbedbb17dc",
+  "result_sha256": "959ae50ec94ba5d0e9ec86133cc4b1a91f7543c50b9caa6a187b1193b23134b4",
+  "convention": "p_camera = Rcl * p_lidar + Pcl",
+  "Rcl": [
+    -0.043728,
+    -0.99898,
+    -0.011323,
+    0.387579,
+    -0.006517,
+    -0.921814,
+    0.920799,
+    -0.044697,
+    0.387468
+  ],
+  "Pcl": [
+    0.035215,
+    -0.062104,
+    -0.006656
+  ],
+  "calibration_rmse_m": 0.0042,
+  "validation_note": "Original successful scene11 solver result, deployed at user request. Experimental candidates excluded. Held-out projection mismatch remains; deployment is not an accuracy acceptance.",
+  "source": "/home/pi/fast_livo2_ws/src/FAST-LIVO2/config/mid360.yaml",
+  "installed": "/home/pi/fast_livo2_ws/install/fast_livo/share/fast_livo/config/mid360.yaml",
+  "source_config": "/home/pi/fast_livo2_ws/src/FAST-LIVO2/config/mid360.yaml",
+  "runtime_config": "/home/pi/fast_livo2_ws/install/fast_livo/share/fast_livo/config/mid360.yaml",
+  "backup": "/home/pi/fast_livo2_ws/backups/scene11_20261113_17a7aa6f",
+  "local_backup": "C:\\Users\\25764\\Documents\\ChatGPT\\fast——livo2\\_scene11_diagnose\\deployment\\scene11_20261113_17a7aa6f\\local_before",
+  "updated_at_utc": "2026-11-13T08:21:20.835984+00:00",
+  "scope": "Rcl/Pcl only; intrinsics, LiDAR-IMU extrinsics, synchronization and mapping options preserved",
+  "offline_policy": "New captures snapshot the updated install config. Existing capture snapshots are preserved. run_cpp.bat selects current Rcl/Pcl by default for matching sensor mounting; --capture-camera-extrinsics explicitly uses a capture's original calibration.",
+  "rotation_orthogonality_error": 1.9317030128568945e-06,
+  "determinant": 1.0000012315363256,
+  "sha256": {
+    "mid360.yaml": "c444357a36ef3bf99d7b69417af18e598c38de2089175d5614ef01741353d1e5",
+    "camera_pinhole.yaml": "75e377f24f42e3374ccf6f2527362a10a5fcbfc8782713abd4b21501482476a3"
+  },
+  "previous_mid360_sha256": "9bf9120035d5ecb64fea8a3a91b23c300208d7f4b0290f8d7bc4e28e8aa98266",
+  "offline_current_directories": [
+    "D:\\desk_file\\offline_reconstruct\\calibration\\current",
+    "D:\\desk_file\\offline_reconstruct\\build\\calibration\\current"
+  ]
+}

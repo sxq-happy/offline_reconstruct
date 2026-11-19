@@ -18,6 +18,7 @@
 #include <ceres/rotation.h>
 #endif
 #include <QCoreApplication>
+#include <QImageReader>
 #include <QImage>
 #include <QString>
 
@@ -38,10 +39,18 @@
 // repeated industrial geometry; --no-btc-loop selects Scan Context directly.
 #include "include/btc.h"
 #include "fast_lio_offline.h"
+#include "multi_scan_refinement.h"
+#include "rgb_refinement.h"
+#include "surface_fusion.h"
+#include "segment_color.h"
+#include "intensity_color.h"
+#include "spatial_bundle.h"
+#include "preview_cloud.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -61,6 +70,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -80,13 +90,24 @@ constexpr float kPi = 3.14159265358979323846f;
 struct Options {
     fs::path root;
     fs::path output;
-    float icpVoxel = 0.03f;
-    float mapVoxel = 0.01f;
-    // MID360 pure-LiDAR fusion default: 1.5 cm.  A 5 mm voxel is below the
-    // sensor's range-dependent noise floor and mostly preserves measurement
-    // jitter instead of adding useful surface detail.  The explicit
-    // --lidar-map-voxel option remains available for close-range inspection.
-    float lidarMapVoxel = 0.015f;
+    // Camera-only override: raw IMU/LiDAR calibration and timing remain tied
+    // to the capture. Historical sensor snapshots are never rewritten.
+    fs::path cameraExtrinsics;
+    bool captureCameraExtrinsics = false;
+    bool currentCameraExtrinsics = false;
+    fs::path externalImuTrajectory;
+    // Optional accepted pre-surface VXF4 records for reproducible geometry
+    // comparisons, including actual sensor views and observation confidence.
+    fs::path surfaceAuditDir;
+    float icpVoxel = 0.05f;
+    float mapVoxel = 0.010f;
+    // Output sampling does not change sensor accuracy or registration.
+    // Keep a practical 10 mm map; explicit voxel options retain fine-detail
+    // 5 mm exports without collecting the same raw data again.
+    float lidarMapVoxel = 0.010f;
+    // Registration map resolution is independent of the exported map voxel.
+    double lioVoxelOverride = 0.0;
+    double lioPlaneThresholdOverride = 0.0;
     double minIcpFitness = 0.70;
     double maxIcpRmse = 0.18;
     double maxTranslationSpeed = 2.5;
@@ -104,6 +125,11 @@ struct Options {
     std::size_t fusionCachePoints = 750000;
     std::size_t fusionMergeFanIn = 8;
     double denoiseStd = 1.8;
+    double lidarDenoiseStd = 2.2;
+    bool multiViewSupportFilter = true;
+    std::uint64_t lidarMinFrameSupport = 2;
+    int supportMinNeighbors = 2;
+    double supportRadius = 0.04;
     // Legacy CLI compatibility: final filtering is now always spatially
     // streamed, regardless of total map size.
     std::size_t maxDenoisePoints = 3000000;
@@ -113,23 +139,31 @@ struct Options {
     double denoiseTileSize = 4.0;
     double denoiseHalo = 0.20;
     int denoiseMeanK = 20;
-    // Remove only truly isolated fused points by default.  Requiring one
-    // neighbour preserves narrow pipes, surface boundaries, and sparse far
-    // range returns much better than an aggressive statistical filter.
+    int lidarDenoiseMeanK = 16;
     double isolationRadius = 0.08;
     int isolationMinNeighbors = 2;
+    // Sparse narrow structures need a wider neighbourhood than isolated
+    // returns; the planar residual gate below removes edge fuzz separately.
+    double lidarIsolationRadius = 0.12;
+    int lidarIsolationMinNeighbors = 2;
     std::size_t maxIsolationPoints = 3000000;  // Legacy CLI compatibility.
     // Edge-aware LiDAR cleanup: remove points that are far from a locally
     // planar neighbourhood, while preserving non-planar pipes and thin
     // structures. This is intentionally disabled for the RGB product.
     bool edgePlaneDenoise = true;
     int edgePlaneK = 20;
-    double edgePlaneResidual = 0.025;
+    double edgePlaneResidual = 0.018;
     double edgePlanarityRatio = 0.08;
-    // A second, uniform product for surface reconstruction. The dense
-    // lidar_registered.ply remains unchanged in intent; mesh_ready.ply avoids
-    // sending 1 cm repeated samples and isolated tips directly to a mesher.
-    float meshVoxel = 0.025f;
+    bool surfaceFusion = true;
+    offline_surface::Config surface = [] {
+        offline_surface::Config config;
+        config.reconstructSurface = true;
+        config.reconstructionWideSupport = true;
+        config.reconstructionMultiscale = true;
+        config.reconstructionFineGuard = true;
+        config.reconstructionDetails = true;
+        return config;
+    }();
     bool denseRgb = true;
     // Optional normal export for surface reconstruction tools.
     bool exportNormals = false;
@@ -142,22 +176,43 @@ struct Options {
     std::size_t localMapFrames = 12;
     double blind = 0.8;
     double maxRange = 60.0;
-    // Pseudo-colour limits for the pure LiDAR export. These are sensor-range
-    // limits, not world-coordinate limits, so colours remain stable while moving.
-    // Pure-LiDAR pseudo-colour is referenced to the first device pose.  This
-    // is a world-space radius, so revisiting a place produces the same colour
-    // and a long walk does not reset the palette at every scan.
+    // Default scalar reflectivity display. Legacy geometric regions remain
+    // an explicit option; camera RGB is a separate output product.
+    std::string lidarColorMode{"reflectivity"};
+    bool intensityGray{false};
+    double intensityLow{0.0}, intensityHigh{255.0};
+    bool intensityAuto{true};
+    mutable bool previewIntensityLocked{false};
+    mutable double previewIntensityLow{0.},previewIntensityHigh{255.};
     double lidarColorNear = 0.0;
-    double lidarColorFar = 180.0;
-    // Gamma below one expands the usually dense near-range part of a MID360
-    // scan, giving walls, pipes and fittings visibly different depth bands.
-    double lidarColorGamma = 0.62;
+    double lidarColorFar = 12.0;
+    double lidarColorGamma = 1.0;
     int lidarColorBands = 256;
     // RGB is kept only for images with enough local edge energy.  Geometry is
     // always retained and receives LiDAR depth colour when an image is
     // rejected, so a blurred exposure cannot damage the map.
     double minImageSharpness = 12.0;
     std::size_t imageCacheSize = 6;
+    bool rgbKeyframes = false;
+    bool rgbBestColor = true;
+    bool rgbSurfaceFusion = true;
+    bool rgbMapReprojection = true;
+    bool rgbFromLidarGeometry = true;
+    bool rgbCoverageSelection = true;
+    // Direct projection is the normal export path. Additional camera/colour
+    // adjustment and visibility filtering are explicitly opt-in diagnostics.
+    bool rgbDirectColor = true;
+    bool rgbOcclusionCheck = false;
+    bool rgbPhotometricRefinement = false;
+    bool rgbGeometricRefinement = false;
+    bool rgbExposureCorrection = false;
+    bool exportRgbKeyframes = false;
+    double rgbKeyframeTranslation = 0.03;
+    double rgbKeyframeRotationDeg = 1.5;
+    double rgbKeyframeSeconds = 2.0;
+    std::string rgbClock{"header"};
+    double maxRgbPairingSec = 0.075;
+    double imageTimeOffsetOverride = std::numeric_limits<double>::quiet_NaN();
     int maxScans = 0;
     Vec3d gyroBias = Vec3d(kDefaultGyroBias[0], kDefaultGyroBias[1], kDefaultGyroBias[2]);
     bool gyroBiasOverride = false;
@@ -176,6 +231,10 @@ struct Options {
     std::string frontend{"fast-lio"};
     bool poseGraph = true;
     bool finalPoseRefinement = true;
+    bool localMultiScan = false; // Experimental: no demonstrated real-capture gain yet.
+    bool spatialBundle = false; // Independent global spatial BA candidate, validated before commit.
+    bool lidarOnly = false;
+    int jointWindowScans = 15; // Explicit bounded trial; no default behavior change.
     double refinementMaxTranslation = 0.10;
     double refinementMaxRotationDeg = 2.5;
     int keyframeStride = 5;
@@ -281,6 +340,7 @@ struct AcceptedScan {
     // Final fusion reuses these exact knots so it cannot silently apply a
     // different deskew model from the one used for registration.
     std::vector<offline_lio::MotionKnot> lioMotion;
+    bool stationaryLocked{};
 };
 
 struct TrajectoryRow {
@@ -296,6 +356,8 @@ struct TrajectoryRow {
 };
 
 struct Calibration {
+    int imageWidth{640};
+    int imageHeight{480};
     double fx{};
     double fy{};
     double cx{};
@@ -305,8 +367,7 @@ struct Calibration {
     Vec3d lidarToCameraT{Vec3d::Zero()};
     Eigen::Matrix3d lidarToImuR{Eigen::Matrix3d::Identity()};
     Vec3d lidarToImuT{Vec3d::Zero()};
-    // Match FAST-LIVO2's image callback: corrected image time is the common
-    // board receive clock plus time_offset.img_time_offset.
+    // Sensor header time plus the explicitly calibrated image offset.
     double imageTimeOffsetSec{};
     // Match FAST-LIVO2's IMU callback: corrected IMU time is the raw header
     // time minus time_offset.imu_time_offset.
@@ -318,6 +379,8 @@ struct Calibration {
     // reprocessed with a different bias if a later calibration is available.
     struct ImuInitialization {
         bool valid{};
+        std::int64_t startStampNs{};
+        std::int64_t endStampNs{};
         double durationSec{};
         std::size_t sampleCount{};
         Vec3d gyroBias{Vec3d::Zero()};
@@ -329,15 +392,7 @@ struct Calibration {
     } imuInitialization;
 };
 
-struct WeightedPoint {
-    float x{};
-    float y{};
-    float z{};
-    float r{};
-    float g{};
-    float b{};
-    std::uint64_t count{1};
-};
+using WeightedPoint = offline_surface::Point;
 
 struct VoxelKey {
     std::int64_t x{};
@@ -364,7 +419,12 @@ struct VoxelAccumulator {
     double sr{};
     double sg{};
     double sb{};
+    double weight{}, svx{}, svy{}, svz{};
+    double intensitySum{}, intensityWeight{};
     std::uint64_t count{};
+    float bestScore{-1.0f};
+    std::array<float, 3> bestColor{};
+    std::uint32_t bestSourceImage{};
 };
 
 std::string readText(const fs::path& path) {
@@ -434,11 +494,18 @@ bool yamlBool(const std::string& text, const std::string& key, bool fallback) {
     return value == "true" || value == "1";
 }
 
+std::int64_t yamlTimestamp(const std::string& text, const std::string& key) {
+    // Epoch nanoseconds must not pass through double (which loses low bits).
+    const std::regex expression("(?:^|\\n)\\s*" + key + "\\s*:\\s*([0-9]+)(?:[ \\t]*)(?:\\r?\\n|$)");
+    std::smatch match;
+    return std::regex_search(text, match, expression) ? std::stoll(match[1].str()) : 0;
+}
+
 bool finiteVec3(const Vec3d& value) {
     return value.allFinite();
 }
 
-Calibration loadCalibration(const fs::path& root) {
+Calibration loadCalibration(const fs::path& root, const fs::path& cameraExtrinsics = {}) {
     const fs::path cameraPath = root / "camera_pinhole.yaml";
     const fs::path midPath = root / "mid360.yaml";
     if (!fs::is_regular_file(midPath)) {
@@ -449,6 +516,8 @@ Calibration loadCalibration(const fs::path& root) {
     const std::string mid = readText(midPath);
     Calibration c;
     if (hasCameraCalibration) {
+        c.imageWidth = static_cast<int>(yamlScalar(camera, "width", 640));
+        c.imageHeight = static_cast<int>(yamlScalar(camera, "height", 480));
         c.fx = yamlScalar(camera, "fx", 0.0, true);
         c.fy = yamlScalar(camera, "fy", 0.0, true);
         c.cx = yamlScalar(camera, "cx", 0.0, true);
@@ -459,8 +528,9 @@ Calibration loadCalibration(const fs::path& root) {
     } else {
         std::cout << "camera_pinhole.yaml not present; RGB projection disabled\n";
     }
-    const auto rcl = yamlArray(mid, "Rcl");
-    const auto pcl = yamlArray(mid, "Pcl");
+    const std::string cameraTransform = cameraExtrinsics.empty() ? mid : readText(cameraExtrinsics);
+    const auto rcl = yamlArray(cameraTransform, "Rcl");
+    const auto pcl = yamlArray(cameraTransform, "Pcl");
     const auto er = yamlArray(mid, "extrinsic_R");
     const auto et = yamlArray(mid, "extrinsic_T");
     if (er.size() != 9 || et.size() != 3) {
@@ -476,6 +546,11 @@ Calibration loadCalibration(const fs::path& root) {
     for (int i = 0; i < 3; ++i) {
         if (pcl.size() == 3) c.lidarToCameraT[i] = pcl[static_cast<std::size_t>(i)];
         c.lidarToImuT[i] = et[static_cast<std::size_t>(i)];
+    }
+    if (!c.lidarToCameraR.allFinite() || !c.lidarToCameraT.allFinite() ||
+        (c.lidarToCameraR.transpose() * c.lidarToCameraR - Eigen::Matrix3d::Identity()).norm() > 1e-3 ||
+        std::abs(c.lidarToCameraR.determinant() - 1.0) > 1e-3) {
+        throw std::runtime_error("invalid camera extrinsics (expected p_camera = Rcl * p_lidar + Pcl)");
     }
     c.imageTimeOffsetSec = yamlScalar(mid, "img_time_offset", 0.0);
     c.imuTimeOffsetSec = yamlScalar(mid, "imu_time_offset", 0.0);
@@ -501,6 +576,8 @@ Calibration loadCalibration(const fs::path& root) {
             const auto gravity = yamlArray(init, "gravity_body_m_s2");
             if (yamlBool(init, "valid", false) && gyro.size() == 3 && accel.size() == 3) {
                 c.imuInitialization.valid = true;
+                c.imuInitialization.startStampNs = yamlTimestamp(init, "start_stamp_ns");
+                c.imuInitialization.endStampNs = yamlTimestamp(init, "end_stamp_ns");
                 c.imuInitialization.durationSec = yamlScalar(init, "duration_s", 0.0);
                 c.imuInitialization.sampleCount = static_cast<std::size_t>(std::max(
                     0.0, yamlScalar(init, "sample_count", 0.0)));
@@ -715,10 +792,12 @@ double median(std::vector<double> values);
 
 class LongDataset {
 public:
-    explicit LongDataset(fs::path root, double imageTimeOffsetSec, double imuTimeOffsetSec)
+    explicit LongDataset(fs::path root, double imageTimeOffsetSec, double imuTimeOffsetSec,
+                         std::string rgbClock = "header")
         : root_(std::move(root)), dbFiles_(bagFiles(root_)),
           imageTimeOffsetNs_(static_cast<std::int64_t>(std::llround(imageTimeOffsetSec * 1e9))),
-          configuredImuOffsetNs_(static_cast<std::int64_t>(std::llround(-imuTimeOffsetSec * 1e9))) {
+          configuredImuOffsetNs_(static_cast<std::int64_t>(std::llround(-imuTimeOffsetSec * 1e9))),
+          rgbClock_(std::move(rgbClock)) {
         const fs::path completionMarker = root_ / "LONG_CAPTURE_COMPLETE.json";
         if (!fs::is_regular_file(completionMarker)) {
             throw std::runtime_error("incomplete windows_lio_raw_v3 capture: LONG_CAPTURE_COMPLETE.json is missing");
@@ -832,8 +911,10 @@ private:
             try {
                 RgbMeta image;
                 image.receiveNs = std::stoll(row[columns["receive_stamp_ns"]]);
-                image.alignedReceiveNs = image.receiveNs + imageTimeOffsetNs_;
                 image.imageStampNs = std::stoll(row[columns["image_stamp_ns"]]);
+                const auto stamp = rgbClock_ == "receive" ? image.receiveNs : image.imageStampNs;
+                if (stamp <= 0) continue;
+                image.alignedReceiveNs = stamp + imageTimeOffsetNs_;
                 image.image = root_ / row[columns["image_file"]];
                 if (fs::is_regular_file(image.image) && fs::file_size(image.image) > 16) rgb_.push_back(std::move(image));
             } catch (const std::exception&) {
@@ -987,7 +1068,16 @@ private:
                 std::int64_t imageDelta = 0;
                 fs::path imagePath;
                 if (!rgb_.empty()) {
-                    const auto [rgbIndex, delta] = nearestRgb(stamp);
+                    // FAST-LIO deskews to the END of the sweep. Use the same
+                    // sensor clock and reference instant for RGB association.
+                    std::vector<LidarPoint> raw;
+                    std::uint32_t maxOffset = 0;
+                    std::uint64_t decodedTimebase = 0;
+                    if (!decodeCustom(blob, static_cast<std::size_t>(bytes), decodedTimebase, raw)) continue;
+                    for (const auto& point : raw) maxOffset = std::max(maxOffset, point.offsetNs);
+                    if (maxOffset < 1000000U || maxOffset > 250000000U) maxOffset = 100000000U;
+                    const auto reference = static_cast<std::int64_t>(timebase) + maxOffset;
+                    const auto [rgbIndex, delta] = nearestRgb(reference);
                     const auto& image = rgb_[rgbIndex];
                     imageStamp = image.imageStampNs;
                     imageReceive = image.receiveNs;
@@ -1089,6 +1179,7 @@ private:
     int imuTopicId_{-1};
     int lidarTopicId_{-1};
     std::int64_t imuClockOffsetNs_{};
+    std::string rgbClock_;
 };
 
 std::int64_t lidarClockStamp(const ScanMeta& scan) {
@@ -1223,6 +1314,8 @@ Calibration::ImuInitialization estimateStaticInitialization(
     const double duration = static_cast<double>(stamps.back() - stamps.front()) * 1e-9;
     result.durationSec = std::clamp(duration, 0.0, requestedDurationSec);
     result.sampleCount = gyros.size();
+    result.startStampNs = stamps.front();
+    result.endStampNs = stamps.back();
 
     const auto trimmedMean = [](const std::vector<double>& input) {
         if (input.empty()) return 0.0;
@@ -1285,49 +1378,50 @@ Calibration::ImuInitialization estimateStaticInitialization(
     return result;
 }
 
-struct StartupMotionInfo {
-    bool enabled{};
-    bool detected{};
-    std::int64_t stamp{};
-    double gyroThreshold{};
-    double accelThreshold{};
+struct StartupStaticWindow {
+    std::int64_t begin{};
+    std::int64_t end{};
+    bool enabled() const { return begin > 0 && end > begin; }
 };
 
-// The recorder establishes a validated stationary reference before the user
-// is told to pick up the device.  Preserve that contract in the offline front
-// end: do not let an underconstrained ICP turn changing MID360 sampling
-// patterns into fictitious motion.  Motion must persist for 50 ms, which
-// rejects isolated IMU spikes while responding before the next 10 Hz scan.
-StartupMotionInfo detectStartupMotion(const std::vector<ImuSample>& samples,
-                                      const Calibration::ImuInitialization& init) {
-    StartupMotionInfo result;
-    if (!init.valid || samples.empty()) return result;
-    result.enabled = true;
-    result.gyroThreshold = std::max(0.035, 6.0 * init.gyroStdNorm);
-    result.accelThreshold = std::max(0.65, 6.0 * init.accelNormStd);
-    const std::int64_t analysisStart = samples.front().stamp +
-        static_cast<std::int64_t>(std::max(8.0, init.durationSec) * 1e9);
-    constexpr std::int64_t kConfirmationNs = 50000000LL;
-    std::int64_t candidateStart = 0;
-    for (const auto& sample : samples) {
-        if (sample.stamp < analysisStart) continue;
-        const double gyroResidual = (sample.gyro - init.gyroBias).norm();
-        const Vec3d acceleration = init.accelScale * sample.accel;
-        const double accelResidual = (acceleration - init.accelMean).norm();
-        const bool moving = gyroResidual > result.gyroThreshold ||
-                            accelResidual > result.accelThreshold;
-        if (!moving) {
-            candidateStart = 0;
-            continue;
-        }
-        if (candidateStart == 0) candidateStart = sample.stamp;
-        if (sample.stamp - candidateStart >= kConfirmationNs) {
-            result.detected = true;
-            result.stamp = candidateStart;
-            return result;
-        }
+// Validate the recorded interval against the actual corrected IMU stream.
+// Never extend it using a motion threshold: slow motion must remain free.
+StartupStaticWindow validatedStartupWindow(const std::vector<ImuSample>& samples,
+                                           const Calibration::ImuInitialization& init) {
+    if (!init.valid || init.startStampNs <= 0 || init.endStampNs <= init.startStampNs ||
+        init.endStampNs - init.startStampNs < 8000000000LL ||
+        samples.empty() || !init.gyroBias.allFinite() || !init.accelMean.allFinite() ||
+        !std::isfinite(init.accelScale) || init.accelScale <= 0 ||
+        init.gyroBias.norm() > .1 || init.accelMean.norm() < 8.0 || init.accelMean.norm() > 11.5)
+        return {};
+    auto first = std::lower_bound(samples.begin(), samples.end(), init.startStampNs,
+        [](const ImuSample& a, std::int64_t t) { return a.stamp < t; });
+    // The recorder can start a few milliseconds after initialization starts.
+    // Validate only their intersection; an absent bag prefix/suffix is not
+    // an internal IMU gap. Never extend the independently recorded interval.
+    if (first == samples.end()) return {};
+    const auto coveredBegin = std::max(init.startStampNs, samples.front().stamp);
+    const auto coveredEnd = std::min(init.endStampNs, samples.back().stamp);
+    if (coveredEnd - coveredBegin < 8000000000LL ||
+        first->stamp - coveredBegin > 20000000LL) return {};
+    std::size_t count = 0;
+    std::int64_t previous = first->stamp;
+    double gyroSquared = 0, accelSquared = 0;
+    for (auto it = first; it != samples.end() && it->stamp <= init.endStampNs; ++it) {
+        if (!it->gyro.allFinite() || !it->accel.allFinite() ||
+            it->stamp - previous > 20000000LL) return {};
+        const double gyro = (it->gyro - init.gyroBias).norm();
+        const double accel = (init.accelScale * it->accel - init.accelMean).norm();
+        if (gyro > .03 || accel > .35) return {};
+        gyroSquared += gyro * gyro;
+        accelSquared += accel * accel;
+        previous = it->stamp;
+        ++count;
     }
-    return result;
+    if (count < 1000 || previous - first->stamp < 8000000000LL ||
+        coveredEnd - previous > 20000000LL ||
+        std::sqrt(gyroSquared / count) > .01 || std::sqrt(accelSquared / count) > .12) return {};
+    return {first->stamp, previous};
 }
 
 Eigen::Matrix3d skew3(const Vec3d& v) {
@@ -2301,7 +2395,8 @@ bool rotationConsistentWithImu(const RegistrationResult& result, const Mat4f& pr
     return true;
 }
 
-std::vector<WeightedPoint> reduceVoxels(const std::vector<WeightedPoint>& input, float voxel) {
+std::vector<WeightedPoint> reduceVoxels(const std::vector<WeightedPoint>& input, float voxel,
+                                       bool bestColor = false) {
     std::unordered_map<VoxelKey, VoxelAccumulator, VoxelHash> map;
     map.reserve(input.size());
     for (const auto& point : input) {
@@ -2309,19 +2404,53 @@ std::vector<WeightedPoint> reduceVoxels(const std::vector<WeightedPoint>& input,
                            static_cast<std::int64_t>(std::floor(point.y / voxel)),
                            static_cast<std::int64_t>(std::floor(point.z / voxel))};
         auto& value = map[key];
-        const double weight = static_cast<double>(point.count);
+        // Geometry remains an observation mean. RGB confidence is a maximum,
+        // not an accumulated vote: a long blurry revisit must never overrule
+        // a clear view merely because it contains more frames.
+        const double weight = bestColor ? static_cast<double>(point.count) :
+            std::max(0.000001, static_cast<double>(point.weight));
         value.sx += point.x * weight; value.sy += point.y * weight; value.sz += point.z * weight;
         value.sr += point.r * weight; value.sg += point.g * weight; value.sb += point.b * weight;
+        value.svx += point.vx * weight; value.svy += point.vy * weight; value.svz += point.vz * weight;
+        value.weight += weight;
         value.count += point.count;
+        // A geometry voxel remembers its first time-paired colour observation.
+        // min(nonzero id) is associative across disk chunks and revisits;
+        // geometric confidence/counts must not change the selected photograph.
+        if (point.sourceImage && (!value.bestSourceImage || point.sourceImage < value.bestSourceImage) && !bestColor)
+            value.bestSourceImage = point.sourceImage;
+        if (std::isfinite(point.intensity)) {
+            value.intensitySum += point.intensity * weight;
+            value.intensityWeight += weight;
+        }
+        const std::array<float, 3> color{point.r, point.g, point.b};
+        if (bestColor && (point.weight > value.bestScore ||
+            (point.weight == value.bestScore && (color < value.bestColor ||
+             (color == value.bestColor && point.sourceImage < value.bestSourceImage))))) {
+            value.bestScore = point.weight;
+            value.bestColor = color;
+            value.bestSourceImage = point.sourceImage;
+        }
     }
     std::vector<WeightedPoint> output;
     output.reserve(map.size());
     for (const auto& [key, value] : map) {
         if (!value.count) continue;
-        const double inverse = 1.0 / static_cast<double>(value.count);
+        const double inverse = 1.0 / value.weight;
         output.push_back({static_cast<float>(value.sx * inverse), static_cast<float>(value.sy * inverse),
                           static_cast<float>(value.sz * inverse), static_cast<float>(value.sr * inverse),
-                          static_cast<float>(value.sg * inverse), static_cast<float>(value.sb * inverse), value.count});
+                          static_cast<float>(value.sg * inverse), static_cast<float>(value.sb * inverse), value.count,
+                          static_cast<float>(value.weight), static_cast<float>(value.svx * inverse),
+                          static_cast<float>(value.svy * inverse), static_cast<float>(value.svz * inverse)});
+        if (value.intensityWeight > 0)
+            output.back().intensity = static_cast<float>(value.intensitySum / value.intensityWeight);
+        if (!bestColor) output.back().sourceImage = value.bestSourceImage;
+        if (bestColor) {
+            auto& point = output.back();
+            point.r = value.bestColor[0]; point.g = value.bestColor[1]; point.b = value.bestColor[2];
+            point.weight = value.bestScore;
+            point.sourceImage = value.bestSourceImage;
+        }
     }
     return output;
 }
@@ -2335,15 +2464,28 @@ public:
     };
 
     DiskVoxelFusion(fs::path scratch, std::string name, float voxel,
-                    std::size_t cachePoints, std::size_t fanIn)
+                    std::size_t cachePoints, std::size_t fanIn, bool bestColor = false)
         : scratch_(std::move(scratch)), name_(std::move(name)), voxel_(voxel),
-          cachePoints_(cachePoints), fanIn_(std::max<std::size_t>(2, fanIn)) {
+          cachePoints_(cachePoints), fanIn_(std::max<std::size_t>(2, fanIn)), bestColor_(bestColor) {
         fs::create_directories(scratch_);
     }
 
     void add(const std::vector<WeightedPoint>& points) {
         pending_.insert(pending_.end(), points.begin(), points.end());
         if (pending_.size() >= cachePoints_) flush();
+    }
+
+    // Reduce one scan before it enters the cross-frame accumulator. A scan
+    // can contain many samples in one output voxel, but it contributes only
+    // one unit of support to that voxel.
+    void addFrame(const std::vector<WeightedPoint>& points) {
+        if (points.empty()) return;
+        auto frame = reduceVoxels(points, voxel_, bestColor_);
+        for (auto& point : frame) {
+            if (!bestColor_) point.weight /= static_cast<float>(std::max<std::uint64_t>(1, point.count));
+            point.count = 1;
+        }
+        add(frame);
     }
 
     // Recover source chunks left by an interrupted fusion or finalization.
@@ -2363,7 +2505,8 @@ public:
             // A filtered product is not an input chunk for this fusion.  It
             // may be left by a crash during the denoise/write phase; the
             // source tile chunks are authoritative and will be regenerated.
-            if (filename.rfind(name_ + "_filtered_", 0) == 0) continue;
+            if (filename.rfind(name_ + "_filtered_", 0) == 0 ||
+                filename.rfind(name_ + "_denoised_", 0) == 0) continue;
             try {
                 (void)chunkPointCount(entry.path());
                 recovered.push_back(entry.path());
@@ -2435,7 +2578,7 @@ public:
                         auto part = readChunk(paths[i]);
                         all.insert(all.end(), part.begin(), part.end());
                     }
-                    const fs::path output = writeChunk(reduceVoxels(all, voxel_), mergePass++);
+                    const fs::path output = writeChunk(reduceVoxels(all, voxel_, bestColor_), mergePass++);
                     merged.push_back(output);
                     for (std::size_t i = start; i < end; ++i) fs::remove(paths[i]);
                 }
@@ -2470,11 +2613,36 @@ public:
         std::uint32_t version{}; std::uint64_t count{};
         in.read(reinterpret_cast<char*>(&version), sizeof(version));
         in.read(reinterpret_cast<char*>(&count), sizeof(count));
-        if (std::memcmp(magic, "VXF1", 4) != 0 || version != 1 || count > 100000000ULL) {
+        const bool legacy = std::memcmp(magic, "VXF1", 4) == 0 && version == 1;
+        const bool v2 = std::memcmp(magic, "VXF2", 4) == 0 && version == 2;
+        const bool v3 = std::memcmp(magic, "VXF3", 4) == 0 && version == 3;
+        const bool current = std::memcmp(magic, "VXF4", 4) == 0 && version == 4;
+        if ((!legacy && !v2 && !v3 && !current) || count > 100000000ULL) {
             throw std::runtime_error("invalid fusion chunk " + path.string());
         }
         std::vector<WeightedPoint> points(static_cast<std::size_t>(count));
-        in.read(reinterpret_cast<char*>(points.data()), static_cast<std::streamsize>(points.size() * sizeof(WeightedPoint)));
+        if (legacy) {
+            struct LegacyPoint { float x, y, z, r, g, b; std::uint64_t count; };
+            static_assert(sizeof(LegacyPoint) == 32, "legacy VXF layout changed");
+            for (auto& point : points) {
+                LegacyPoint old{};
+                in.read(reinterpret_cast<char*>(&old), sizeof(old));
+                point = {old.x, old.y, old.z, old.r, old.g, old.b, old.count,
+                         static_cast<float>(old.count), 0, 0, 0};
+            }
+        } else if (v2) {
+            struct V2Point { float x,y,z,r,g,b; std::uint64_t count; float weight,vx,vy,vz; };
+            static_assert(sizeof(V2Point) == 48, "VXF2 disk layout changed");
+            for (auto& point : points) {
+                V2Point old{};
+                in.read(reinterpret_cast<char*>(&old), sizeof(old));
+                point = {old.x,old.y,old.z,old.r,old.g,old.b,old.count,old.weight,old.vx,old.vy,old.vz};
+            }
+        } else {
+            in.read(reinterpret_cast<char*>(points.data()), static_cast<std::streamsize>(points.size() * sizeof(WeightedPoint)));
+            // VXF3's final four bytes were padding, never an intensity value.
+            if (v3) for (auto& p : points) p.intensity = std::numeric_limits<float>::quiet_NaN();
+        }
         if (!in) throw std::runtime_error("truncated fusion chunk " + path.string());
         return points;
     }
@@ -2486,7 +2654,12 @@ public:
         std::uint32_t version{}; std::uint64_t count{};
         in.read(reinterpret_cast<char*>(&version), sizeof(version));
         in.read(reinterpret_cast<char*>(&count), sizeof(count));
-        if (!in || std::memcmp(magic, "VXF1", 4) != 0 || version != 1 || count > 100000000ULL) {
+        const bool legacy = std::memcmp(magic, "VXF1", 4) == 0 && version == 1;
+        const bool v2 = std::memcmp(magic, "VXF2", 4) == 0 && version == 2;
+        const bool v3 = std::memcmp(magic, "VXF3", 4) == 0 && version == 3;
+        const bool current = std::memcmp(magic, "VXF4", 4) == 0 && version == 4;
+        if (!in || (!legacy && !v2 && !v3 && !current) || count > 100000000ULL ||
+            fs::file_size(path) != 16ULL + count * (legacy ? 32ULL : (v2 ? 48ULL : sizeof(WeightedPoint)))) {
             throw std::runtime_error("invalid fusion chunk " + path.string());
         }
         return count;
@@ -2497,8 +2670,8 @@ public:
         const fs::path temporary = path.string() + ".tmp";
         std::ofstream out(temporary, std::ios::binary);
         if (!out) throw std::runtime_error("cannot write filtered chunk " + temporary.string());
-        out.write("VXF1", 4);
-        const std::uint32_t version = 1;
+        out.write("VXF4", 4);
+        const std::uint32_t version = 4;
         const std::uint64_t count = points.size();
         out.write(reinterpret_cast<const char*>(&version), sizeof(version));
         out.write(reinterpret_cast<const char*>(&count), sizeof(count));
@@ -2522,8 +2695,8 @@ private:
         const fs::path temporary = path.string() + ".tmp";
         std::ofstream out(temporary, std::ios::binary);
         if (!out) throw std::runtime_error("cannot write fusion chunk " + temporary.string());
-        out.write("VXF1", 4);
-        const std::uint32_t version = 1;
+        out.write("VXF4", 4);
+        const std::uint32_t version = 4;
         const std::uint64_t count = points.size();
         out.write(reinterpret_cast<const char*>(&version), sizeof(version));
         out.write(reinterpret_cast<const char*>(&count), sizeof(count));
@@ -2545,12 +2718,13 @@ private:
     std::size_t cachePoints_;
     std::size_t fanIn_;
     std::size_t sequence_{};
+    bool bestColor_{};
     std::vector<WeightedPoint> pending_;
     std::vector<fs::path> files_;
 
     void flush() {
         if (pending_.empty()) return;
-        const auto reduced = reduceVoxels(pending_, voxel_);
+        const auto reduced = reduceVoxels(pending_, voxel_, bestColor_);
         files_.push_back(writeChunk(reduced, 0));
         pending_.clear();
         pending_.shrink_to_fit();
@@ -2566,16 +2740,36 @@ QImage loadImage(const fs::path& path) {
     return image.convertToFormat(QImage::Format_RGB888);
 }
 
+struct ImageQuality {
+    static constexpr int columns = 8, rows = 6;
+    std::array<double, columns * rows> sharpness{}, clipped{};
+    double clippedFraction{};
+    std::size_t cell(double u, double v, int width, int height) const {
+        const int x = std::clamp(static_cast<int>(u * columns / std::max(1, width)), 0, columns - 1);
+        const int y = std::clamp(static_cast<int>(v * rows / std::max(1, height)), 0, rows - 1);
+        return static_cast<std::size_t>(y * columns + x);
+    }
+    double weight(double u, double v, int width, int height, double globalSharpness) const {
+        const auto i = cell(u, v, width, height);
+        // Low texture alone is not evidence of blur. Keep a non-zero floor,
+        // but prefer detailed, well exposed patches when views overlap.
+        const double detail = std::clamp(std::log1p(sharpness[i]) /
+            std::max(1.0, std::log1p(globalSharpness)), 0.0, 1.5);
+        return (.4 + .6 * detail) * std::clamp(1.0 - .75 * clipped[i], .25, 1.0);
+    }
+};
+
 class ImageCache {
 public:
     explicit ImageCache(std::size_t capacity) : capacity_(std::max<std::size_t>(1, capacity)) {}
 
-    bool get(const fs::path& path, QImage& image, double& sharpness) {
+    bool get(const fs::path& path, QImage& image, double& sharpness, ImageQuality* quality = nullptr) {
         const std::string key = path.lexically_normal().string();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->key != key) continue;
             image = it->image;
             sharpness = it->sharpness;
+            if (quality) *quality = it->quality;
             Entry entry = std::move(*it);
             entries_.erase(it);
             entries_.push_front(std::move(entry));
@@ -2584,9 +2778,10 @@ public:
         Entry entry;
         entry.key = key;
         entry.image = loadImage(path);
-        entry.sharpness = entry.image.isNull() ? 0.0 : computeSharpness(entry.image);
+        entry.sharpness = entry.image.isNull() ? 0.0 : computeSharpness(entry.image, entry.quality);
         image = entry.image;
         sharpness = entry.sharpness;
+        if (quality) *quality = entry.quality;
         entries_.push_front(std::move(entry));
         while (entries_.size() > capacity_) entries_.pop_back();
         return !image.isNull();
@@ -2597,12 +2792,13 @@ private:
         std::string key;
         QImage image;
         double sharpness{};
+        ImageQuality quality;
     };
 
-    static double computeSharpness(const QImage& source) {
+    static double computeSharpness(const QImage& source, ImageQuality& quality) {
         // Work on a bounded grayscale image. The variance of a 4-neighbour
-        // Laplacian is cheap to compute and separates motion/defocus blur
-        // without making exposure or colour affect the decision.
+        // Laplacian is cheap to compute. It is a quality heuristic, so low
+        // texture, exposure and sensor noise can also affect this score.
         const QImage gray = source.scaled(320, 240, Qt::KeepAspectRatio,
                                           Qt::FastTransformation)
                                   .convertToFormat(QImage::Format_Grayscale8);
@@ -2610,6 +2806,8 @@ private:
         long double sum = 0.0;
         long double sumSq = 0.0;
         std::size_t count = 0;
+        std::array<long double, ImageQuality::columns * ImageQuality::rows> localSum{}, localSq{};
+        std::array<std::size_t, ImageQuality::columns * ImageQuality::rows> localCount{}, clippedCount{};
         for (int y = 1; y + 1 < gray.height(); ++y) {
             const auto* above = gray.constScanLine(y - 1);
             const auto* row = gray.constScanLine(y);
@@ -2623,10 +2821,25 @@ private:
                 sum += lap;
                 sumSq += static_cast<long double>(lap) * lap;
                 ++count;
+                const auto cell = quality.cell(x, y, gray.width(), gray.height());
+                localSum[cell] += lap;
+                localSq[cell] += static_cast<long double>(lap) * lap;
+                ++localCount[cell];
+                if (row[x] <= 5 || row[x] >= 250) ++clippedCount[cell];
             }
         }
         if (count < 2) return 0.0;
         const long double mean = sum / static_cast<long double>(count);
+        std::size_t allClipped = 0;
+        for (std::size_t i = 0; i < localCount.size(); ++i) {
+            if (!localCount[i]) continue;
+            const auto n = static_cast<long double>(localCount[i]);
+            const auto m = localSum[i] / n;
+            quality.sharpness[i] = std::max(0.0, static_cast<double>(localSq[i] / n - m * m));
+            quality.clipped[i] = static_cast<double>(clippedCount[i]) / localCount[i];
+            allClipped += clippedCount[i];
+        }
+        quality.clippedFraction = static_cast<double>(allClipped) / count;
         return static_cast<double>(sumSq / static_cast<long double>(count) - mean * mean);
     }
 
@@ -2640,11 +2853,124 @@ struct ImageProjection {
     double depth{};
 };
 
+// The deskewed scan and its saved XYZ stay at the scan-end LIO pose.
+// Only the colour lookup is moved to the actual image acquisition time.
+class RgbPoseTimeline {
+public:
+    RgbPoseTimeline(const std::vector<AcceptedScan>& accepted,
+                    const Calibration& calibration) {
+        Mat4d imuFromLidar = Mat4d::Identity();
+        imuFromLidar.block<3, 3>(0, 0) = calibration.lidarToImuR;
+        imuFromLidar.block<3, 1>(0, 3) = calibration.lidarToImuT;
+        for (const auto& scan : accepted) {
+            if (scan.lioMotion.empty()) continue;
+            const auto& end = scan.lioMotion.back();
+            Mat4d predictedEnd = Mat4d::Identity();
+            predictedEnd.block<3, 3>(0, 0) = end.world_from_imu_rotation;
+            predictedEnd.block<3, 1>(0, 3) = end.world_from_imu_translation;
+            predictedEnd *= imuFromLidar;
+            const Mat4d correction = scan.optimizedPose.cast<double>() * predictedEnd.inverse();
+            for (const auto& knot : scan.lioMotion) {
+                Mat4d pose = Mat4d::Identity();
+                pose.block<3, 3>(0, 0) = knot.world_from_imu_rotation;
+                pose.block<3, 1>(0, 3) = knot.world_from_imu_translation;
+                pose = correction * pose * imuFromLidar;
+                knots_.push_back({knot.stamp_ns, pose});
+            }
+        }
+        std::stable_sort(knots_.begin(), knots_.end(), [](const Knot& a, const Knot& b) {
+            return a.stamp < b.stamp;
+        });
+        knots_.erase(std::unique(knots_.begin(), knots_.end(), [](const Knot& a, const Knot& b) {
+            return a.stamp == b.stamp;
+        }), knots_.end());
+    }
+
+    bool poseAt(std::int64_t stamp, Mat4d& pose) const {
+        if (knots_.empty() || stamp < knots_.front().stamp || stamp > knots_.back().stamp) return false;
+        const auto right = std::lower_bound(knots_.begin(), knots_.end(), stamp,
+            [](const Knot& item, std::int64_t t) { return item.stamp < t; });
+        if (right == knots_.end()) return false;
+        if (right == knots_.begin() || right->stamp == stamp) { pose = right->pose; return true; }
+        const auto& left = *(right - 1);
+        if (right->stamp - left.stamp > 250000000LL) return false;
+        const double alpha = static_cast<double>(stamp - left.stamp) /
+                             static_cast<double>(right->stamp - left.stamp);
+        pose.setIdentity();
+        pose.block<3, 3>(0, 0) = Eigen::Quaterniond(left.pose.block<3, 3>(0, 0))
+            .slerp(alpha, Eigen::Quaterniond(right->pose.block<3, 3>(0, 0))).normalized().toRotationMatrix();
+        pose.block<3, 1>(0, 3) = (1.0 - alpha) * left.pose.block<3, 1>(0, 3) +
+                                alpha * right->pose.block<3, 1>(0, 3);
+        return pose.allFinite();
+    }
+private:
+    // MSVC stable_sort's temporary buffer rejects extended-aligned records.
+    struct Knot { std::int64_t stamp; Eigen::Matrix<double, 4, 4, Eigen::DontAlign> pose; };
+    std::vector<Knot> knots_;
+};
+
+// Assign one clear image to each small pose/time neighbourhood. All LiDAR
+// scans still contribute geometry, and are transformed to that image's pose.
+std::vector<ScanMeta> selectRgbKeyframes(const std::vector<AcceptedScan>& accepted,
+                                        const std::vector<ScanMeta>& scans,
+                                        const std::vector<RgbMeta>& images,
+                                        const RgbPoseTimeline& timeline,
+                                        const Options& options, ImageCache& cache) {
+    auto result = scans;
+    if (!options.rgbKeyframes || accepted.empty() || images.empty()) return result;
+    const auto stampOf = [&](const AcceptedScan& scan) {
+        return scan.lioMotion.empty() ? lidarClockStamp(scans[static_cast<std::size_t>(scan.scanIndex)]) + 100000000LL
+                                     : scan.lioMotion.back().stamp_ns;
+    };
+    for (std::size_t begin = 0; begin < accepted.size();) {
+        std::size_t end = begin + 1;
+        const auto firstStamp = stampOf(accepted[begin]);
+        const auto& firstPose = accepted[begin].optimizedPose;
+        for (; end < accepted.size(); ++end) {
+            const auto& pose = accepted[end].optimizedPose;
+            if ((pose.block<3, 1>(0, 3) - firstPose.block<3, 1>(0, 3)).norm() >= options.rgbKeyframeTranslation ||
+                rotationAngleDeg(pose, firstPose) >= options.rgbKeyframeRotationDeg ||
+                (stampOf(accepted[end]) - firstStamp) * 1e-9 >= options.rgbKeyframeSeconds) break;
+        }
+        const auto lastStamp = stampOf(accepted[end - 1]);
+        const auto margin = static_cast<std::int64_t>(options.maxRgbPairingSec * 1e9);
+        auto it = std::lower_bound(images.begin(), images.end(), firstStamp - margin,
+            [](const RgbMeta& frame, std::int64_t stamp) { return frame.alignedReceiveNs < stamp; });
+        const RgbMeta* best = nullptr;
+        double bestScore = -1.0;
+        for (; it != images.end() && it->alignedReceiveNs <= lastStamp + margin; ++it) {
+            Mat4d pose, before, after;
+            if (!timeline.poseAt(it->alignedReceiveNs, pose)) continue;
+            QImage image; double sharpness = 0; ImageQuality quality;
+            if (!cache.get(it->image, image, sharpness, &quality) || sharpness < options.minImageSharpness) continue;
+            double angularSpeed = 0;
+            if (timeline.poseAt(it->alignedReceiveNs - 10000000LL, before) &&
+                timeline.poseAt(it->alignedReceiveNs + 10000000LL, after)) {
+                angularSpeed = Eigen::AngleAxisd(before.block<3, 3>(0, 0).transpose() *
+                                                 after.block<3, 3>(0, 0)).angle() / 0.02;
+            }
+            const double score = std::log1p(sharpness) * (1.0 - .75 * quality.clippedFraction) /
+                                 (1.0 + 4.0 * angularSpeed * angularSpeed);
+            if (score > bestScore) { bestScore = score; best = &*it; }
+        }
+        for (std::size_t i = begin; i < end; ++i) {
+            auto& scan = result[static_cast<std::size_t>(accepted[i].scanIndex)];
+            if (!best) { scan.image.clear(); continue; }
+            scan.image = best->image; scan.imageStamp = best->imageStampNs;
+            scan.imageReceive = best->receiveNs;
+            scan.imageDelta = best->alignedReceiveNs - stampOf(accepted[i]);
+        }
+        begin = end;
+    }
+    return result;
+}
+
 bool projectToImage(const QImage& image, const Vec3f& point, const Calibration& calibration,
                     ImageProjection& projection) {
     const Vec3d lidarPoint = point.cast<double>();
     const Vec3d camera = calibration.lidarToCameraR * lidarPoint + calibration.lidarToCameraT;
-    if (camera.z() <= 0.15) return false;
+    if (!camera.allFinite() || camera.z() <= 0.15 || image.width() != calibration.imageWidth ||
+        image.height() != calibration.imageHeight) return false;
     const double x = camera.x() / camera.z();
     const double y = camera.y() / camera.z();
     const double k1 = calibration.distortion[0], k2 = calibration.distortion[1];
@@ -2652,11 +2978,16 @@ bool projectToImage(const QImage& image, const Vec3f& point, const Calibration& 
     const double radius2 = x * x + y * y;
     const double radius4 = radius2 * radius2;
     const double radial = 1.0 + k1 * radius2 + k2 * radius4 + k3 * radius4 * radius2;
+    // A high-order radial model can fold distant off-screen rays back into
+    // the image. Reject its non-monotonic branch before pixel sampling.
+    if (radial <= 0.0 || 1.0 + 3.0 * k1 * radius2 + 5.0 * k2 * radius4 +
+                           7.0 * k3 * radius4 * radius2 <= 0.0) return false;
     const double xd = x * radial + 2.0 * p1 * x * y + p2 * (radius2 + 2.0 * x * x);
     const double yd = y * radial + p1 * (radius2 + 2.0 * y * y) + 2.0 * p2 * x * y;
     const double u = calibration.fx * xd + calibration.cx;
     const double v = calibration.fy * yd + calibration.cy;
-    if (u < 1.0 || u >= image.width() - 2.0 || v < 1.0 || v >= image.height() - 2.0) return false;
+    if (!std::isfinite(u) || !std::isfinite(v) ||
+        u < 1.0 || u >= image.width() - 2.0 || v < 1.0 || v >= image.height() - 2.0) return false;
     projection = {u, v, camera.z()};
     return true;
 }
@@ -2709,6 +3040,17 @@ bool isVisibleInImage(const ImageProjection& projection, const std::vector<float
 std::array<float, 3> depthPseudoColor(float rangeMeters, double nearMeters, double farMeters,
                                       double gamma = 0.62, int bands = 64);
 
+std::array<float, 3> lidarPseudoColor(const Vec3f& world, std::uint8_t reflectivity,
+                                      const Options& options) {
+    if (options.lidarColorMode == "edges" || options.lidarColorMode == "segments")
+        return offline_segment::spatialColor(world.x(),world.y(),world.z());
+    if (options.lidarColorMode == "reflectivity")
+        return offline_intensity::color(reflectivity,options.intensityLow,options.intensityHigh,options.intensityGray);
+    const float coordinate = options.lidarColorMode == "height" ? world.z() : world.norm();
+    return depthPseudoColor(coordinate, options.lidarColorNear, options.lidarColorFar,
+                            options.lidarColorGamma, options.lidarColorBands);
+}
+
 std::vector<WeightedPoint> colorized(const std::vector<Vec3f>& localPoints, const Mat4f& pose,
                                      const ScanMeta& scan, const Calibration& calibration, const Options& options,
                                      int& projected, std::vector<WeightedPoint>* rgbOnly) {
@@ -2722,8 +3064,7 @@ std::vector<WeightedPoint> colorized(const std::vector<Vec3f>& localPoints, cons
     for (const auto& local : localPoints) {
         Eigen::Vector4f homogeneous(local.x(), local.y(), local.z(), 1.0f);
         const Vec3f world = (pose * homogeneous).head<3>();
-        const auto fallback = depthPseudoColor(world.norm(), options.lidarColorNear, options.lidarColorFar,
-                                               options.lidarColorGamma, options.lidarColorBands);
+        const auto fallback = lidarPseudoColor(world, 0, options);
         std::array<std::uint8_t, 3> color{
             static_cast<std::uint8_t>(std::lround(fallback[0])),
             static_cast<std::uint8_t>(std::lround(fallback[1])),
@@ -2781,8 +3122,7 @@ std::vector<WeightedPoint> depthColorizedLidar(const std::vector<Vec3f>& localPo
     result.reserve(localPoints.size());
     for (const Vec3f& local : localPoints) {
         const Vec3f world = (pose * Eigen::Vector4f(local.x(), local.y(), local.z(), 1.0f)).head<3>();
-        const auto rgb = depthPseudoColor(world.norm(), options.lidarColorNear, options.lidarColorFar,
-                                          options.lidarColorGamma, options.lidarColorBands);
+        const auto rgb = lidarPseudoColor(world, 0, options);
         result.push_back({world.x(), world.y(), world.z(), rgb[0], rgb[1], rgb[2], 1});
     }
     return result;
@@ -2807,19 +3147,38 @@ std::vector<WeightedPoint> motionCompensatedGeometry(const std::vector<LidarPoin
                                                       bool useDeskew,
                                                       const Vec3f& translationDeskewLocal,
                                                       const std::vector<offline_lio::MotionKnot>* lioMotion = nullptr,
-                                                      const offline_lio::Config* lioConfig = nullptr) {
+                                                      const offline_lio::Config* lioConfig = nullptr,
+                                                      const RgbPoseTimeline* rgbTimeline = nullptr) {
     projected = 0;
     QImage image;
     if (imageRejectedForBlur) *imageRejectedForBlur = false;
-    constexpr std::int64_t kMaxColorPairingNs = 300000000LL;
+    const auto maxPairingNs = static_cast<std::int64_t>(std::llround(
+        (options.maxRgbPairingSec + (options.rgbKeyframes && rgbTimeline ? options.rgbKeyframeSeconds : 0.0)) * 1e9));
     double imageSharpness = 0.0;
-    bool hasImage = std::llabs(scan.imageDelta) <= kMaxColorPairingNs &&
+    bool hasImage = !options.lidarOnly && std::llabs(scan.imageDelta) <= maxPairingNs &&
                     !scan.image.empty() && fs::is_regular_file(scan.image) &&
                     imageCache.get(scan.image, image, imageSharpness);
     if (hasImage && imageSharpness < options.minImageSharpness) {
         hasImage = false;
         if (imageRejectedForBlur) *imageRejectedForBlur = true;
     }
+    Mat4d imageFromScan = Mat4d::Identity();
+    if (hasImage && rgbTimeline) {
+        Mat4d imagePose;
+        const auto imageStamp = options.rgbClock == "receive" ? scan.imageReceive : scan.imageStamp;
+        const auto correctedStamp = imageStamp + static_cast<std::int64_t>(
+            std::llround(calibration.imageTimeOffsetSec * 1e9));
+        if (!rgbTimeline->poseAt(correctedStamp, imagePose)) {
+            // Keep geometry when there is no trustworthy trajectory bracket.
+            hasImage = false;
+        } else {
+            imageFromScan = imagePose.inverse() * startPose.cast<double>();
+        }
+    }
+    const auto atImageTime = [&](const Vec3f& scanPoint) -> Vec3f {
+        return (imageFromScan * Eigen::Vector4d(scanPoint.x(), scanPoint.y(), scanPoint.z(), 1.0))
+            .head<3>().cast<float>();
+    };
     const double duration = static_cast<double>(std::max<std::uint64_t>(1, scanDurationNs));
     const int imageWidth = hasImage ? image.width() : 0;
     const int imageHeight = hasImage ? image.height() : 0;
@@ -2853,7 +3212,7 @@ std::vector<WeightedPoint> motionCompensatedGeometry(const std::vector<LidarPoin
     // creates a conservative per-frame visibility test without inventing
     // depth for pixels the LiDAR did not observe.
     for (const auto& point : raw) {
-        if (!hasImage) break;
+        if (!hasImage || !options.rgbOcclusionCheck) break;
         Vec3f rawLocal;
         if (!rawPointInRange(point, options, rawLocal)) continue;
         ImageProjection projection;
@@ -2861,7 +3220,7 @@ std::vector<WeightedPoint> motionCompensatedGeometry(const std::vector<LidarPoin
         Vec3f unusedWorld;
         const double alpha = std::clamp(static_cast<double>(point.offsetNs) / duration, 0.0, 1.0);
         if (!localAndWorld(point, alpha, local, unusedWorld)) continue;
-        if (!projectToImage(image, local, calibration, projection)) continue;
+        if (!projectToImage(image, atImageTime(local), calibration, projection)) continue;
         const int x = std::clamp(static_cast<int>(std::lround(projection.u)), 0, imageWidth - 1);
         const int y = std::clamp(static_cast<int>(std::lround(projection.v)), 0, imageHeight - 1);
         for (int dy = -1; dy <= 1; ++dy) {
@@ -2892,29 +3251,46 @@ std::vector<WeightedPoint> motionCompensatedGeometry(const std::vector<LidarPoin
         Vec3f local;
         Vec3f world;
         if (!localAndWorld(point, alpha, local, world)) continue;
-        const auto fallback = depthPseudoColor(world.norm(), options.lidarColorNear, options.lidarColorFar,
-                                               options.lidarColorGamma, options.lidarColorBands);
+        const auto fallback = lidarPseudoColor(world, point.reflectivity, options);
         std::array<std::uint8_t, 3> color{
             static_cast<std::uint8_t>(std::lround(fallback[0])),
             static_cast<std::uint8_t>(std::lround(fallback[1])),
             static_cast<std::uint8_t>(std::lround(fallback[2]))};
         ImageProjection projection;
-        const bool hasColor = hasImage && projectToImage(image, local, calibration, projection) &&
-                              isVisibleInImage(projection, zBuffer, imageWidth, imageHeight) &&
+        const bool hasColor = hasImage && projectToImage(image, atImageTime(local), calibration, projection) &&
+                              (!options.rgbOcclusionCheck || isVisibleInImage(projection, zBuffer, imageWidth, imageHeight)) &&
                               sampleRgbAt(image, projection, color);
         if (hasColor) ++projected;
         geometry.push_back({world.x(), world.y(), world.z(), static_cast<float>(color[0]),
                             static_cast<float>(color[1]), static_cast<float>(color[2]), 1});
         if (lidarOnly) {
-            const auto depthColor = depthPseudoColor(world.norm(), options.lidarColorNear,
-                                                      options.lidarColorFar, options.lidarColorGamma,
-                                                      options.lidarColorBands);
-            lidarOnly->push_back({world.x(), world.y(), world.z(), depthColor[0], depthColor[1],
-                                  depthColor[2], 1});
+            lidarOnly->push_back({world.x(), world.y(), world.z(), fallback[0], fallback[1], fallback[2], 1});
+            lidarOnly->back().intensity = point.reflectivity;
+            if (options.surfaceFusion) {
+                auto& observation = lidarOnly->back();
+                const Vec3f towardSensor = startPose.block<3, 1>(0, 3) - world;
+                const float range = towardSensor.norm();
+                if (range > 0.0f) {
+                    const Vec3f view = towardSensor / range;
+                    observation.vx = view.x(); observation.vy = view.y(); observation.vz = view.z();
+                    observation.weight = 1.0f / (1.0f + (range * range) / 400.0f);
+                }
+            }
         }
         if (hasColor && rgbOnly) {
             rgbOnly->push_back({world.x(), world.y(), world.z(), static_cast<float>(color[0]),
                                 static_cast<float>(color[1]), static_cast<float>(color[2]), 1});
+            auto& observation = rgbOnly->back();
+            const Vec3f view = startPose.block<3, 1>(0, 3) - world;
+            if (view.norm() > 1e-6f) {
+                const Vec3f unit = view.normalized();
+                observation.vx = unit.x(); observation.vy = unit.y(); observation.vz = unit.z();
+            }
+            const double edge = std::min({projection.u, projection.v,
+                imageWidth - 1.0 - projection.u, imageHeight - 1.0 - projection.v});
+            observation.weight = static_cast<float>(
+                std::log1p(imageSharpness) * std::clamp(edge / 40.0, 0.05, 1.0) /
+                (1.0 + projection.depth * projection.depth / 100.0));
         }
     }
     return geometry;
@@ -2937,9 +3313,9 @@ std::vector<WeightedPoint> motionCompensatedDepthLidar(const std::vector<LidarPo
         Vec3f world;
         if (!deskewedWorldPoint(point, timebase, preintegrator, calibration,
                                 startPose, endPose, alpha, local, world)) continue;
-        const auto rgb = depthPseudoColor(world.norm(), options.lidarColorNear, options.lidarColorFar,
-                                          options.lidarColorGamma, options.lidarColorBands);
+        const auto rgb = lidarPseudoColor(world, point.reflectivity, options);
         result.push_back({world.x(), world.y(), world.z(), rgb[0], rgb[1], rgb[2], 1});
+        result.back().intensity = point.reflectivity;
     }
     return result;
 }
@@ -3162,9 +3538,61 @@ pcl::Indices edgeAwarePlaneIndices(const pcl::PointCloud<pcl::PointXYZ>& cloud,
             continue;
         }
         // At a real geometric edge the neighbourhood is not planar. Such
-        // points are retained even when their distance is comparatively high.
+        // points are retained when their own surface has close support.
         const double localPlanarity = eigenvalues[0] / total;
         if (!std::isfinite(localPlanarity) || localPlanarity > planarityRatio) {
+            // A mixed neighbourhood is common between parallel pipes. Test
+            // only the compact nearest patch, and remove a point only when
+            // that patch clearly describes another surface and the query has
+            // no nearby support of its own.
+            constexpr double kOwnSupport2 = 0.012 * 0.012;
+            constexpr double kCompactPatch2 = 0.04 * 0.04;
+            int closeSupport = 0;
+            Eigen::Vector3d compactMean = Eigen::Vector3d::Zero();
+            int compactCount = 0;
+            double farthest2 = 0.0;
+            for (int i = 0; i < found && compactCount < 8; ++i) {
+                const int index = neighbours[static_cast<std::size_t>(i)];
+                if (index == candidate || index < 0 ||
+                    static_cast<std::size_t>(index) >= cloud.size()) continue;
+                const double distance2 = distances[static_cast<std::size_t>(i)];
+                if (distance2 <= kOwnSupport2) ++closeSupport;
+                const auto& neighbour = cloud[static_cast<std::size_t>(index)];
+                compactMean += Eigen::Vector3d(neighbour.x, neighbour.y, neighbour.z);
+                farthest2 = distance2;
+                ++compactCount;
+            }
+            if (closeSupport < 3 && compactCount == 8 && farthest2 <= kCompactPatch2) {
+                compactMean /= static_cast<double>(compactCount);
+                Eigen::Matrix3d compactCovariance = Eigen::Matrix3d::Zero();
+                for (int i = 0, compactUsed = 0; i < found && compactUsed < 8; ++i) {
+                    const int index = neighbours[static_cast<std::size_t>(i)];
+                    if (index == candidate || index < 0 ||
+                        static_cast<std::size_t>(index) >= cloud.size()) continue;
+                    const auto& neighbour = cloud[static_cast<std::size_t>(index)];
+                    const Eigen::Vector3d delta =
+                        Eigen::Vector3d(neighbour.x, neighbour.y, neighbour.z) - compactMean;
+                    compactCovariance.noalias() += delta * delta.transpose();
+                    ++compactUsed;
+                }
+                const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> compactSolver(
+                    compactCovariance / static_cast<double>(compactCount));
+                if (compactSolver.info() == Eigen::Success) {
+                    const Eigen::Vector3d compactValues = compactSolver.eigenvalues();
+                    const double compactTotal = compactValues.sum();
+                    if (compactTotal > 1e-10 &&
+                        compactValues[0] / compactTotal < 0.04 &&
+                        compactValues[2] > 0.008 * 0.008) {
+                        const Eigen::Vector3d query(point.x, point.y, point.z);
+                        const double compactResidual = std::abs(
+                            compactSolver.eigenvectors().col(0).dot(query - compactMean));
+                        if (compactResidual > maxResidual) {
+                            ++removed;
+                            continue;
+                        }
+                    }
+                }
+            }
             kept.push_back(candidate);
             continue;
         }
@@ -3284,20 +3712,61 @@ void writePlyAtomic(const fs::path& path, const std::vector<WeightedPoint>& poin
 
 struct StreamingProductStats {
     std::uint64_t beforeIsolation{};
+    std::uint64_t afterSupport{};
+    std::uint64_t supportRemoved{};
     std::uint64_t afterIsolation{};
     std::uint64_t afterEdgePlane{};
     std::uint64_t edgePlaneRemoved{};
     std::uint64_t afterDenoise{};
+    std::uint64_t afterSurface{};
+    offline_surface::Stats surface;
+    offline_intensity::Range intensityRange;
+    bool surfaceApplied{};
     bool isolationApplied{};
+    bool supportApplied{};
     bool edgePlaneApplied{};
     bool denoiseApplied{};
     std::size_t tileCount{};
+    std::unordered_map<std::uint32_t, std::uint64_t> sourceImagePoints;
+    std::uint64_t mapReprojectionUnseen{};
+    std::uint64_t mapReprojectionOccludedTests{};
+    std::uint64_t mapReprojectionCandidates{};
+    std::size_t rgbValidCameras{};
+    std::size_t rgbSelectedCameras{};
+    std::size_t rgbAddedCameras{};
+    std::size_t rgbRefinementWindows{};
+    std::size_t rgbRefinementAccepted{};
+    std::size_t rgbRefinedCameras{};
+    std::size_t rgbGeometryWindows{},rgbGeometryAccepted{},rgbGeometryCameras{};
 };
 
 void writePlyChunksAtomic(const fs::path& path,
                           const std::vector<DiskVoxelFusion::SpatialChunk>& chunks,
                           std::uint64_t pointCount, bool includeNormals = false,
-                          float normalRadius = 0.08f) {
+                          float normalRadius = 0.08f,
+                          const offline_segment::Model* segmentColors = nullptr,
+                          const Options* lidarOptions = nullptr,
+                          offline_intensity::Range* appliedIntensity = nullptr) {
+    offline_intensity::Range displayRange;
+    if(lidarOptions) {
+        displayRange.low=lidarOptions->intensityLow;displayRange.high=lidarOptions->intensityHigh;
+        if(lidarOptions->lidarColorMode=="reflectivity") {
+            offline_intensity::Histogram histogram;
+            for(const auto& chunk:chunks)
+                for(const auto& p:DiskVoxelFusion::readChunk(chunk.path))histogram.add(p.intensity);
+            const auto measured=histogram.range();
+            displayRange.valid=measured.valid;displayRange.invalid=measured.invalid;
+            if(lidarOptions->intensityAuto)displayRange=measured;
+            if(lidarOptions->intensityAuto) {
+            std::cout<<"LiDAR intensity global P02-P98 display range: "<<displayRange.low<<".."<<displayRange.high
+                     <<" (raw scalar unchanged)\n";
+            }
+            lidarOptions->previewIntensityLow=displayRange.low;
+            lidarOptions->previewIntensityHigh=displayRange.high;
+            lidarOptions->previewIntensityLocked=true;
+        }
+    }
+    if(appliedIntensity)*appliedIntensity=displayRange;
     const fs::path temporary = path.string() + ".tmp";
     std::ofstream out(temporary, std::ios::binary);
     if (!out) throw std::runtime_error("cannot write " + temporary.string());
@@ -3305,6 +3774,7 @@ void writePlyChunksAtomic(const fs::path& path,
     out << "element vertex " << pointCount << "\n";
     out << "property float x\nproperty float y\nproperty float z\n";
     out << "property uchar red\nproperty uchar green\nproperty uchar blue\n";
+    if (lidarOptions) out << "property float scalar_Intensity\n";
     if (includeNormals) {
         out << "property float nx\nproperty float ny\nproperty float nz\n";
     }
@@ -3322,11 +3792,17 @@ void writePlyChunksAtomic(const fs::path& path,
             out.write(reinterpret_cast<const char*>(&point.x), sizeof(float));
             out.write(reinterpret_cast<const char*>(&point.y), sizeof(float));
             out.write(reinterpret_cast<const char*>(&point.z), sizeof(float));
+            const auto color = lidarOptions && lidarOptions->lidarColorMode == "reflectivity"
+                ? offline_intensity::color(point.intensity,displayRange.low,
+                                           displayRange.high,lidarOptions->intensityGray)
+                : segmentColors ? segmentColors->color(point.x, point.y, point.z)
+                                             : std::array<float,3>{point.r, point.g, point.b};
             const std::uint8_t rgb[3] = {
-                static_cast<std::uint8_t>(std::clamp(std::lround(point.r), 0L, 255L)),
-                static_cast<std::uint8_t>(std::clamp(std::lround(point.g), 0L, 255L)),
-                static_cast<std::uint8_t>(std::clamp(std::lround(point.b), 0L, 255L))};
+                static_cast<std::uint8_t>(std::clamp(std::lround(color[0]), 0L, 255L)),
+                static_cast<std::uint8_t>(std::clamp(std::lround(color[1]), 0L, 255L)),
+                static_cast<std::uint8_t>(std::clamp(std::lround(color[2]), 0L, 255L))};
             out.write(reinterpret_cast<const char*>(rgb), 3);
+            if (lidarOptions) out.write(reinterpret_cast<const char*>(&point.intensity),sizeof(float));
             if (includeNormals) {
                 const Vec3f normal = i < normals.size() ? normals[i] : Vec3f::Zero();
                 out.write(reinterpret_cast<const char*>(normal.data()), 3 * sizeof(float));
@@ -3375,8 +3851,7 @@ StreamingProductStats finalizeProductStreaming(DiskVoxelFusion& fusion,
                                                const fs::path& scratch,
                                                const Options& options,
                                                bool cleanupFusion = true,
-                                               const fs::path& meshOutput = {},
-                                               float meshVoxel = 0.0f) {
+                                               std::vector<DiskVoxelFusion::SpatialChunk>* retainedTiles = nullptr) {
     auto tiles = fusion.finalizeSpatial(options.denoiseTileSize);
     StreamingProductStats stats;
     stats.tileCount = tiles.size();
@@ -3386,30 +3861,41 @@ StreamingProductStats finalizeProductStreaming(DiskVoxelFusion& fusion,
     byKey.reserve(tiles.size());
     for (const auto& tile : tiles) byKey.emplace(tile.key, &tile);
 
-    const bool useIsolation = options.isolationRadius > 0.0 &&
-                              options.isolationMinNeighbors > 0;
+    const bool isLidar = name == std::string("lidar");
+    const double isolationRadius = isLidar ? options.lidarIsolationRadius : options.isolationRadius;
+    const int isolationMinNeighbors = isLidar ? options.lidarIsolationMinNeighbors : options.isolationMinNeighbors;
+    const double denoiseStd = isLidar ? options.lidarDenoiseStd : options.denoiseStd;
+    const int denoiseMeanK = isLidar ? options.lidarDenoiseMeanK : options.denoiseMeanK;
+    const bool useIsolation = isolationRadius > 0.0 && isolationMinNeighbors > 0;
+    const bool useSupport = isLidar && options.multiViewSupportFilter &&
+                            options.lidarMinFrameSupport > 0 &&
+                            options.supportRadius > 0.0 &&
+                            options.supportMinNeighbors > 0;
     // Edge-aware filtering is for the pure LiDAR geometry product only. RGB
     // remains governed by its original projection/colour filtering path.
-    const bool useEdgePlane = name == std::string("lidar") &&
+    const bool useEdgePlane = isLidar &&
                               options.edgePlaneDenoise && options.edgePlaneK >= 6 &&
                               options.edgePlaneResidual > 0.0 &&
                               options.edgePlanarityRatio > 0.0;
-    const bool useDenoise = options.denoiseStd > 0.0 && options.denoiseMeanK >= 2;
+    const bool useDenoise = denoiseStd > 0.0 && denoiseMeanK >= 2;
+    const bool useSurface = isLidar ? options.surfaceFusion : options.rgbSurfaceFusion;
+    stats.surfaceApplied = useSurface && !tiles.empty();
     stats.isolationApplied = useIsolation && !tiles.empty();
+    stats.supportApplied = useSupport && !tiles.empty();
     stats.edgePlaneApplied = useEdgePlane && !tiles.empty();
     stats.denoiseApplied = useDenoise && !tiles.empty();
-    const double halo = std::max(useIsolation ? options.isolationRadius : 0.0,
-                                 useDenoise ? options.denoiseHalo : 0.0);
+    const double halo = std::max({useIsolation ? isolationRadius : 0.0,
+                                  useSupport ? options.supportRadius : 0.0,
+                                  useDenoise ? options.denoiseHalo : 0.0,
+                                  useSurface ? (options.surface.reconstructSurface
+                                      ? (options.surface.reconstructionMultiscale ? 3.3 : 2.2) * options.surface.reconstructionRadius
+                                      : 2.0 * options.surface.radius + 2.0 * options.surface.modelVoxel) : 0.0});
     const int tileReach = halo > 0.0
         ? std::max(1, static_cast<int>(std::ceil(halo / options.denoiseTileSize)))
         : 0;
 
     std::vector<DiskVoxelFusion::SpatialChunk> filteredTiles;
     filteredTiles.reserve(tiles.size());
-    std::vector<DiskVoxelFusion::SpatialChunk> meshTiles;
-    const bool writeMeshProduct = !meshOutput.empty() && std::isfinite(meshVoxel) && meshVoxel > 0.0f;
-    if (writeMeshProduct) meshTiles.reserve(tiles.size());
-    std::uint64_t meshPointCount = 0;
     for (std::size_t tileId = 0; tileId < tiles.size(); ++tileId) {
         const auto& tile = tiles[tileId];
         auto sourcePoints = DiskVoxelFusion::readChunk(tile.path);
@@ -3448,12 +3934,44 @@ StreamingProductStats finalizeProductStreaming(DiskVoxelFusion& fusion,
         candidates->reserve(coreCount);
         for (std::size_t i = 0; i < coreCount; ++i) candidates->push_back(static_cast<int>(i));
 
+        // Low-support points can be valid pipe backsides, flanges, or
+        // occluded edges. Remove them only when they also lack a compact
+        // geometric neighbourhood of their own.
+        if (useSupport && cloud->size() > 1 && !candidates->empty()) {
+            pcl::KdTreeFLANN<pcl::PointXYZ> supportTree;
+            supportTree.setInputCloud(cloud);
+            std::vector<int> neighbours;
+            std::vector<float> distances;
+            pcl::Indices kept;
+            kept.reserve(candidates->size());
+            for (const int index : *candidates) {
+                if (index < 0 || static_cast<std::size_t>(index) >= coreCount) continue;
+                const auto& point = sourcePoints[static_cast<std::size_t>(index)];
+                if (point.count >= options.lidarMinFrameSupport) {
+                    kept.push_back(index);
+                    continue;
+                }
+                neighbours.clear();
+                distances.clear();
+                supportTree.radiusSearch((*cloud)[static_cast<std::size_t>(index)],
+                                         options.supportRadius, neighbours, distances);
+                int nearby = 0;
+                for (const int neighbour : neighbours) {
+                    if (neighbour != index) ++nearby;
+                }
+                if (nearby >= options.supportMinNeighbors) kept.push_back(index);
+            }
+            stats.supportRemoved += static_cast<std::uint64_t>(candidates->size() - kept.size());
+            candidates = pcl::IndicesPtr(new pcl::Indices(std::move(kept)));
+        }
+        stats.afterSupport += static_cast<std::uint64_t>(candidates->size());
+
         if (useIsolation && cloud->size() > 1 && !candidates->empty()) {
             pcl::RadiusOutlierRemoval<pcl::PointXYZ> filter;
             filter.setInputCloud(cloud);
             filter.setIndices(candidates);
-            filter.setRadiusSearch(options.isolationRadius);
-            filter.setMinNeighborsInRadius(options.isolationMinNeighbors);
+            filter.setRadiusSearch(isolationRadius);
+            filter.setMinNeighborsInRadius(isolationMinNeighbors);
             pcl::Indices kept;
             filter.filter(kept);
             candidates = pcl::IndicesPtr(new pcl::Indices(std::move(kept)));
@@ -3473,13 +3991,13 @@ StreamingProductStats finalizeProductStreaming(DiskVoxelFusion& fusion,
         stats.afterEdgePlane += static_cast<std::uint64_t>(candidates->size());
 
         if (useDenoise && candidates->size() >= 32 &&
-            cloud->size() > static_cast<std::size_t>(options.denoiseMeanK)) {
+            cloud->size() > static_cast<std::size_t>(denoiseMeanK)) {
             pcl::StatisticalOutlierRemoval<pcl::PointXYZ> filter;
             filter.setInputCloud(cloud);
             filter.setIndices(candidates);
-            filter.setMeanK(std::min<int>(options.denoiseMeanK,
+            filter.setMeanK(std::min<int>(denoiseMeanK,
                                           static_cast<int>(cloud->size()) - 1));
-            filter.setStddevMulThresh(options.denoiseStd);
+            filter.setStddevMulThresh(denoiseStd);
             pcl::Indices kept;
             filter.filter(kept);
             candidates = pcl::IndicesPtr(new pcl::Indices(std::move(kept)));
@@ -3493,39 +4011,105 @@ StreamingProductStats finalizeProductStreaming(DiskVoxelFusion& fusion,
             }
         }
         stats.afterDenoise += static_cast<std::uint64_t>(filtered.size());
+        if (!useSurface) stats.afterSurface += static_cast<std::uint64_t>(filtered.size());
+        if (!isLidar) for (const auto& point : filtered) {
+            if (point.sourceImage) ++stats.sourceImagePoints[point.sourceImage];
+        }
         const fs::path filteredPath = scratch /
-            (std::string(name) + "_filtered_" + std::to_string(tileId) + ".vxf");
+            (std::string(name) + (useSurface ? "_denoised_" : "_filtered_") + std::to_string(tileId) + ".vxf");
         DiskVoxelFusion::writeStandaloneChunk(filteredPath, filtered);
         filteredTiles.push_back({tile.key, filteredPath,
                                  static_cast<std::uint64_t>(filtered.size())});
-        if (writeMeshProduct) {
-            // The mesh product is deliberately made after outlier removal.
-            // reduceVoxels uses global voxel keys, and the 4 m tile size is an
-            // exact multiple of the default 2.5 cm mesh voxel, so adjacent
-            // tiles cannot create duplicate boundary samples.
-            const auto meshPoints = reduceVoxels(filtered, meshVoxel);
-            const fs::path meshPath = scratch /
-                (std::string(name) + "_mesh_filtered_" + std::to_string(tileId) + ".vxf");
-            DiskVoxelFusion::writeStandaloneChunk(meshPath, meshPoints);
-            meshPointCount += static_cast<std::uint64_t>(meshPoints.size());
-            meshTiles.push_back({tile.key, meshPath,
-                                 static_cast<std::uint64_t>(meshPoints.size())});
-        }
         if (tileId == 0 || (tileId + 1) % 25 == 0 || tileId + 1 == tiles.size()) {
             std::cout << name << " filter tile " << tileId + 1 << "/" << tiles.size() << '\n';
         }
     }
 
-    writePlyChunksAtomic(output, filteredTiles, stats.afterDenoise,
-                         options.exportNormals, options.normalRadius);
-    if (writeMeshProduct) {
-        writePlyChunksAtomic(meshOutput, meshTiles, meshPointCount,
-                             options.exportNormals, options.normalRadius);
+    if (useSurface) {
+        // Finish rejection on all tiles before fitting. Core and halo must
+        // use the same accepted set, including across partition boundaries.
+        const auto denoisedTiles = std::move(filteredTiles);
+        if(isLidar && !options.surfaceAuditDir.empty()) {
+            fs::create_directories(options.surfaceAuditDir);
+            for(std::size_t i=0;i<denoisedTiles.size();++i)
+                fs::copy_file(denoisedTiles[i].path,options.surfaceAuditDir/("accepted_"+std::to_string(i)+".vxf"));
+        }
+        filteredTiles.clear(); filteredTiles.reserve(denoisedTiles.size());
+        std::unordered_map<VoxelKey, const DiskVoxelFusion::SpatialChunk*, VoxelHash> denoisedByKey;
+        for (const auto& tile : denoisedTiles) denoisedByKey.emplace(tile.key, &tile);
+        for (std::size_t tileId = 0; tileId < denoisedTiles.size(); ++tileId) {
+            const auto& tile = denoisedTiles[tileId];
+            auto support = DiskVoxelFusion::readChunk(tile.path);
+            std::vector<int> core;
+            core.reserve(support.size());
+            for (std::size_t i = 0; i < support.size(); ++i) core.push_back(static_cast<int>(i));
+            const Vec3d minimum(tile.key.x * options.denoiseTileSize,
+                               tile.key.y * options.denoiseTileSize,
+                               tile.key.z * options.denoiseTileSize);
+            const Vec3d maximum = minimum + Vec3d::Constant(options.denoiseTileSize);
+            for (int dz = -tileReach; dz <= tileReach; ++dz)
+                for (int dy = -tileReach; dy <= tileReach; ++dy)
+                    for (int dx = -tileReach; dx <= tileReach; ++dx) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        const auto found = denoisedByKey.find({tile.key.x + dx, tile.key.y + dy, tile.key.z + dz});
+                        if (found == denoisedByKey.end()) continue;
+                        for (const auto& point : DiskVoxelFusion::readChunk(found->second->path)) {
+                            const Vec3d p(point.x, point.y, point.z);
+                            if ((p.array() < (minimum.array() - halo)).any() ||
+                                (p.array() >= (maximum.array() + halo)).any()) continue;
+                            support.push_back(point);
+                        }
+                    }
+            offline_surface::Stats surfaceStats;
+            auto surfaceConfig = options.surface;
+            if (!isLidar) surfaceConfig.cleanup = false;
+            auto filtered = support.empty() || core.empty() ? std::vector<WeightedPoint>{} :
+                offline_surface::fuse(support, core, surfaceConfig, surfaceStats);
+            stats.surface.add(surfaceStats);
+            filtered = reduceVoxels(filtered, isLidar ? options.lidarMapVoxel : options.mapVoxel,
+                                    !isLidar && options.rgbBestColor);
+            stats.afterSurface += static_cast<std::uint64_t>(filtered.size());
+            const fs::path filteredPath = scratch /
+                (std::string(name) + "_filtered_" + std::to_string(tileId) + ".vxf");
+            DiskVoxelFusion::writeStandaloneChunk(filteredPath, filtered);
+            filteredTiles.push_back({tile.key, filteredPath, static_cast<std::uint64_t>(filtered.size())});
+            if (tileId == 0 || (tileId + 1) % 25 == 0 || tileId + 1 == denoisedTiles.size())
+                std::cout << name << " accepted-support surface tile " << tileId + 1 << '/' << denoisedTiles.size() << '\n';
+        }
+        std::error_code removeError;
+        for (const auto& tile : denoisedTiles) fs::remove(tile.path, removeError);
+        if (!isLidar) {
+            stats.sourceImagePoints.clear();
+            for (const auto& tile : filteredTiles)
+                for (const auto& point : DiskVoxelFusion::readChunk(tile.path))
+                    if (point.sourceImage) ++stats.sourceImagePoints[point.sourceImage];
+        }
     }
+
+    std::unique_ptr<offline_segment::Model> segmentColors;
+    if (isLidar && (options.lidarColorMode == "edges" || options.lidarColorMode == "segments")) {
+        segmentColors = std::make_unique<offline_segment::Model>();
+        for (const auto& tile : filteredTiles) {
+            for (const auto& p : DiskVoxelFusion::readChunk(tile.path)) segmentColors->add(p.x,p.y,p.z);
+        }
+        segmentColors->finish();
+        const auto& s = segmentColors->stats();
+        std::cout << "LiDAR geometric colour: " << s.regions << " surface regions, "
+                  << s.modelCells << " model cells at " << s.effectiveVoxel << " m; geometry unchanged\n";
+    }
+    writePlyChunksAtomic(output, filteredTiles, stats.afterSurface,
+                         options.exportNormals, options.normalRadius, segmentColors.get(),isLidar?&options:nullptr,
+                         isLidar?&stats.intensityRange:nullptr);
     std::error_code ec;
-    for (const auto& tile : filteredTiles) fs::remove(tile.path, ec);
-    for (const auto& tile : meshTiles) fs::remove(tile.path, ec);
-    if (cleanupFusion) fusion.cleanup();
+    if (retainedTiles) *retainedTiles = filteredTiles;
+    else for (const auto& tile : filteredTiles) fs::remove(tile.path, ec);
+    if (cleanupFusion && !retainedTiles) fusion.cleanup();
+    if (stats.supportApplied) {
+        std::cout << name << " multi-view support removed " << stats.supportRemoved
+                  << " points (" << options.lidarMinFrameSupport
+                  << "+ frame observations or " << options.supportMinNeighbors
+                  << " neighbours within " << options.supportRadius << " m kept)\n";
+    }
     std::cout << name << " streaming isolation removed "
               << (stats.beforeIsolation - stats.afterIsolation) << " / "
               << stats.beforeIsolation << " points";
@@ -3534,11 +4118,32 @@ StreamingProductStats finalizeProductStreaming(DiskVoxelFusion& fusion,
     std::cout << "; statistical denoise removed "
               << (stats.afterEdgePlane - stats.afterDenoise) << " / "
               << stats.afterEdgePlane << " points across " << stats.tileCount << " tiles";
-    if (writeMeshProduct) std::cout << "; mesh product " << meshPointCount
-                                    << " points at voxel " << meshVoxel << " m";
     std::cout << '\n';
+    if (stats.surfaceApplied) {
+        std::cout << name << " robust surface fusion: " << stats.surface.corrected
+                  << " corrected, " << stats.surface.rejected << " rejected, "
+                  << stats.surface.unchanged << " unchanged; output " << stats.afterSurface
+                  << " points, mean correction "
+                  << (stats.surface.corrected ? stats.surface.displacementSum /
+                      static_cast<double>(stats.surface.corrected) : 0.0) << " m\n";
+        if(options.surface.reconstructSurface)
+            std::cout << name << " sheet reconstruction: " << stats.surface.reconstructionModels
+                      << " local models, " << stats.surface.reconstructionAmbiguous
+                      << " points retained by structure/ambiguity protection; no support "
+                      << stats.surface.reconstructionNoSupport << ", normal conflict "
+                      << stats.surface.reconstructionNormalConflict << ", depth conflict "
+                      << stats.surface.reconstructionDepthConflict << ", separate structure "
+                      << stats.surface.reconstructionProtected << '\n';
+        if(options.surface.reconstructionDetails)
+            std::cout << name << " small-scale reconstruction: " << stats.surface.detailModels
+                      << " local models, " << stats.surface.detailCorrected << " points corrected\n";
+        if(options.surface.reconstructionLayers)
+            std::cout << name << " opposing-view layer reconstruction: " << stats.surface.layerModels
+                      << " models, " << stats.surface.layerCorrected << " points corrected\n";
+    }
     return stats;
 }
+
 
 bool replacePreviewFile(const fs::path& temporary, const fs::path& destination,
                         std::string& error) noexcept {
@@ -3576,6 +4181,301 @@ bool replacePreviewFile(const fs::path& temporary, const fs::path& destination,
 // snapshots.  A process interruption must never turn a previously valid
 // trajectory/quality/stats file into a zero-byte file that looks complete to
 // the web UI or a downstream script.
+// Reprojection runs after all surface coordinates are final. Visibility uses
+// accumulated LiDAR geometry, including points which never had valid RGB.
+struct MapRgbCamera {
+    std::uint32_t sourceImage{};
+    fs::path image;
+    fs::path depth;
+    Mat4f lidarFromWorld{Mat4f::Identity()};
+    Vec3f position{Vec3f::Zero()};
+    double sharpness{};
+    double motionWeight{1.0};
+    ImageQuality quality;
+    double gain{1.0};
+    double bias{};
+};
+
+double mapRgbViewScore(const MapRgbCamera& camera, const ImageProjection& p,
+                       const Calibration& calibration) {
+    const double edge = std::min({p.u, p.v, calibration.imageWidth - 1.0 - p.u,
+                                  calibration.imageHeight - 1.0 - p.v});
+    return std::log1p(camera.sharpness) * camera.motionWeight *
+        camera.quality.weight(p.u, p.v, calibration.imageWidth, calibration.imageHeight,
+                              camera.sharpness) *
+        std::clamp(edge / 40.0, .05, 1.0) / (1 + p.depth * p.depth / 100.0);
+}
+
+std::vector<float> mapDepthBuffer(const std::vector<WeightedPoint>& points,
+                                  const MapRgbCamera& camera, const Calibration& calibration) {
+    QImage dimensions(calibration.imageWidth, calibration.imageHeight, QImage::Format_RGB888);
+    std::vector<float> depths(static_cast<std::size_t>(dimensions.width()*dimensions.height()),
+                              std::numeric_limits<float>::infinity());
+    for (const auto& point : points) {
+        const Vec3f local=(camera.lidarFromWorld*Eigen::Vector4f(point.x,point.y,point.z,1)).head<3>();
+        ImageProjection p;
+        if (!projectToImage(dimensions,local,calibration,p)) continue;
+        const int x=static_cast<int>(std::lround(p.u)),y=static_cast<int>(std::lround(p.v));
+        for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) {
+            const int px=x+dx,py=y+dy;
+            if(px>=0 && px<dimensions.width() && py>=0 && py<dimensions.height()) {
+                auto& depth=depths[static_cast<std::size_t>(py*dimensions.width()+px)];
+                depth=std::min(depth,static_cast<float>(p.depth));
+            }
+        }
+    }
+    return depths;
+}
+
+bool rgbCameraSeesTile(const MapRgbCamera& camera,const VoxelKey& key,
+                       double size,const Calibration& calibration) {
+    // Conservative frustum rejection in camera coordinates. The broad cone
+    // also covers distorted image corners; projectToImage performs the exact test.
+    const Eigen::Matrix3f cameraR=calibration.lidarToCameraR.cast<float>() * camera.lidarFromWorld.block<3,3>(0,0);
+    const Vec3f cameraT=calibration.lidarToCameraR.cast<float>() * camera.lidarFromWorld.block<3,1>(0,3)
+                          + calibration.lidarToCameraT.cast<float>();
+    int behind=0,left=0,right=0,above=0,below=0;
+    for(int i=0;i<8;++i) {
+        Vec3f p(static_cast<float>((key.x+((i&1)?1:0))*size),
+                static_cast<float>((key.y+((i&2)?1:0))*size),
+                static_cast<float>((key.z+((i&4)?1:0))*size));
+        p=cameraR*p+cameraT;
+        behind+=p.z()<=.15f;left+=p.x() < -2*p.z();right+=p.x()>2*p.z();
+        above+=p.y() < -2*p.z();below+=p.y()>2*p.z();
+    }
+    return behind!=8 && left!=8 && right!=8 && above!=8 && below!=8;
+}
+
+// The scan pairing pass does not decide the final photo pool: an image with
+// no contemporaneous LiDAR hits may still see valid geometry acquired later.
+// Keep its existing selected views, then admit other photos only when they
+// add coarse map coverage or a substantial local quality improvement. The
+// sampled visibility here is only a selection heuristic; the full geometry
+// depth test below remains authoritative for every exported coloured point.
+std::vector<MapRgbCamera> selectMapRgbCameras(
+        const std::vector<DiskVoxelFusion::SpatialChunk>& tiles,
+        const std::vector<RgbMeta>& images,
+        const std::unordered_map<std::string,std::pair<std::uint64_t,std::uint64_t>>& usage,
+        const RgbPoseTimeline& timeline, const Calibration& calibration,
+        const Options& options, const fs::path& scratch, ImageCache& cache,
+        StreamingProductStats& stats) {
+    std::vector<MapRgbCamera> candidates;
+    std::vector<bool> previouslyUsed;
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        const auto& image = images[i];
+        const bool used = usage.find(image.image.generic_string()) != usage.end();
+        if ((options.rgbDirectColor || !options.rgbCoverageSelection) && !used) continue;
+        Mat4d pose, before, after;
+        QImage decoded; double sharpness = 0; ImageQuality quality;
+        if (!timeline.poseAt(image.alignedReceiveNs, pose) ||
+            !cache.get(image.image, decoded, sharpness, &quality) ||
+            sharpness < options.minImageSharpness ||
+            decoded.width() != calibration.imageWidth || decoded.height() != calibration.imageHeight) continue;
+        MapRgbCamera camera;
+        camera.sourceImage = static_cast<std::uint32_t>(i + 1); camera.image = image.image;
+        camera.depth = scratch / ("visibility_" + std::to_string(i + 1) + ".bin");
+        camera.lidarFromWorld = pose.inverse().cast<float>();
+        // Use the optical centre, including the calibrated LiDAR/camera lever arm.
+        const Vec3d centre = -calibration.lidarToCameraR.transpose() * calibration.lidarToCameraT;
+        camera.position = (pose.block<3,3>(0,0) * centre + pose.block<3,1>(0,3)).cast<float>();
+        camera.sharpness = sharpness; camera.quality = quality;
+        if (!options.rgbDirectColor && timeline.poseAt(image.alignedReceiveNs - 10000000LL, before) &&
+            timeline.poseAt(image.alignedReceiveNs + 10000000LL, after)) {
+            const double speed = Eigen::AngleAxisd(before.block<3,3>(0,0).transpose() *
+                                                   after.block<3,3>(0,0)).angle() / .02;
+            camera.motionWeight = 1.0 / (1.0 + 4.0 * speed * speed);
+        }
+        candidates.push_back(std::move(camera)); previouslyUsed.push_back(used);
+    }
+    stats.rgbValidCameras = candidates.size();
+    if (options.rgbDirectColor || !options.rgbCoverageSelection) {
+        stats.rgbSelectedCameras = candidates.size(); return candidates;
+    }
+    std::uint64_t count = 0;
+    for (const auto& tile : tiles) count += tile.count;
+    constexpr std::uint64_t maxSamples = 80000;
+    const std::uint64_t stride = std::max<std::uint64_t>(1, (count + maxSamples - 1) / maxSamples);
+    std::vector<WeightedPoint> samples; samples.reserve(static_cast<std::size_t>(std::min(count, maxSamples)));
+    std::uint64_t ordinal = 0;
+    for (const auto& tile : tiles) {
+        const auto points = DiskVoxelFusion::readChunk(tile.path);
+        for (const auto& p : points) if ((ordinal++ % stride) == 0) samples.push_back(p);
+    }
+    std::vector<double> best(samples.size(), 0.0);
+    std::vector<bool> selected(candidates.size(), false);
+    QImage dimensions(calibration.imageWidth, calibration.imageHeight, QImage::Format_RGB888);
+    const std::size_t minNew = std::min(samples.size(), std::max<std::size_t>(8, samples.size() / 10000));
+    const std::size_t minBetter = std::min(samples.size(), std::max<std::size_t>(16, samples.size() / 1000));
+    const auto consider = [&](std::size_t id, bool keep) {
+        const auto& camera = candidates[id];
+        const auto depth = mapDepthBuffer(samples, camera, calibration);
+        std::vector<std::pair<std::size_t,double>> visible;
+        std::size_t added = 0, improved = 0;
+        for (std::size_t j = 0; j < samples.size(); ++j) {
+            const auto& point = samples[j];
+            const Vec3f world(point.x, point.y, point.z), toward = camera.position - world;
+            const Vec3f view(point.vx, point.vy, point.vz);
+            if (view.norm() > .2f && toward.dot(view) < 0) continue;
+            const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x,point.y,point.z,1)).head<3>();
+            ImageProjection p;
+            if (!projectToImage(dimensions, local, calibration, p) ||
+                !isVisibleInImage(p, depth, dimensions.width(), dimensions.height())) continue;
+            const double score = mapRgbViewScore(camera, p, calibration);
+            if (score <= 0) continue;
+            visible.emplace_back(j, score);
+            if (best[j] == 0) ++added;
+            else if (score > 1.25 * best[j]) ++improved;
+        }
+        if (!keep && (samples.empty() || (added < minNew && improved < minBetter))) return;
+        selected[id] = true;
+        if (!keep) ++stats.rgbAddedCameras;
+        for (const auto& v : visible) best[v.first] = std::max(best[v.first], v.second);
+    };
+    for (std::size_t i = 0; i < candidates.size(); ++i) if (previouslyUsed[i]) consider(i, true);
+    std::vector<std::size_t> remaining;
+    for (std::size_t i = 0; i < candidates.size(); ++i) if (!previouslyUsed[i]) remaining.push_back(i);
+    std::stable_sort(remaining.begin(), remaining.end(), [&](std::size_t a, std::size_t b) {
+        const auto score = [](const MapRgbCamera& c) {
+            return std::log1p(c.sharpness) * c.motionWeight * (1.0 - .75 * c.quality.clippedFraction);
+        };
+        return score(candidates[a]) > score(candidates[b]);
+    });
+    for (const auto i : remaining) consider(i, false);
+    std::vector<MapRgbCamera> result;
+    for (std::size_t i = 0; i < candidates.size(); ++i) if (selected[i]) result.push_back(std::move(candidates[i]));
+    stats.rgbSelectedCameras = result.size();
+    std::cout << "RGB map camera selection: " << result.size() << '/' << candidates.size()
+              << " valid photos; " << stats.rgbAddedCameras << " additional coverage/quality views" << std::endl;
+    return result;
+}
+
+void buildMapRgbDepths(const std::vector<DiskVoxelFusion::SpatialChunk>& tiles,
+                       const std::vector<MapRgbCamera>& cameras,const Calibration& calibration,
+                       const Options& options) {
+    // Clear only files assigned to this call; old-pose depths must never be
+    // merged into a new-pose buffer after photometric adjustment.
+    for(const auto& camera:cameras)fs::remove(camera.depth);
+    for(std::size_t tileId=0;tileId<tiles.size();++tileId) {
+        const auto& tile=tiles[tileId];const auto points=DiskVoxelFusion::readChunk(tile.path);
+        for(const auto& camera:cameras) {
+            if(!rgbCameraSeesTile(camera,tile.key,options.denoiseTileSize,calibration))continue;
+            auto depths=mapDepthBuffer(points,camera,calibration);
+            if(fs::exists(camera.depth)) {
+                std::ifstream previous(camera.depth,std::ios::binary);std::vector<float> old(depths.size());
+                previous.read(reinterpret_cast<char*>(old.data()),static_cast<std::streamsize>(old.size()*sizeof(float)));
+                if(!previous)throw std::runtime_error("incomplete accumulated visibility buffer");
+                for(std::size_t j=0;j<depths.size();++j)depths[j]=std::min(depths[j],old[j]);
+            }
+            std::ofstream output(camera.depth,std::ios::binary|std::ios::trunc);
+            output.write(reinterpret_cast<const char*>(depths.data()),static_cast<std::streamsize>(depths.size()*sizeof(float)));
+            if(!output)throw std::runtime_error("cannot save accumulated visibility buffer");
+        }
+        if(tileId==0||(tileId+1)%10==0||tileId+1==tiles.size())
+            std::cout<<"map visibility tile "<<tileId+1<<'/'<<tiles.size()<<std::endl;
+    }
+}
+
+void refineMapRgbCameras(std::vector<MapRgbCamera>& cameras,
+                         const std::vector<DiskVoxelFusion::SpatialChunk>& tiles,
+                         const Calibration& calibration,const Options& options,
+                         ImageCache& cache,StreamingProductStats& stats);
+
+void reprojectFinalRgb(const std::vector<DiskVoxelFusion::SpatialChunk>& lidarTiles,
+                      const std::vector<DiskVoxelFusion::SpatialChunk>& rgbTiles,
+                      const std::vector<RgbMeta>& images,
+                      const std::unordered_map<std::string,std::pair<std::uint64_t,std::uint64_t>>& usage,
+                      const RgbPoseTimeline& timeline,const Calibration& calibration,
+                      const Options& options,const fs::path& scratch,
+                      ImageCache& cache,StreamingProductStats& stats) {
+    auto cameras = selectMapRgbCameras(lidarTiles, images, usage, timeline, calibration,
+                                       options, scratch, cache, stats);
+    if(cameras.empty()) {
+        const auto& geometry = options.rgbFromLidarGeometry ? lidarTiles : rgbTiles;
+        for (const auto& tile : geometry) stats.mapReprojectionCandidates += tile.count;
+        stats.mapReprojectionUnseen = stats.mapReprojectionCandidates;
+        stats.afterSurface = 0;
+        writePlyChunksAtomic(options.output, {}, 0, options.exportNormals, options.normalRadius);
+        std::cout << "no valid cameras for final-map RGB reprojection; LiDAR product retained" << std::endl;
+        return;
+    }
+    const bool needsDepth = options.rgbOcclusionCheck || (!options.rgbDirectColor &&
+        (options.rgbPhotometricRefinement || options.rgbGeometricRefinement));
+    if(needsDepth) buildMapRgbDepths(lidarTiles,cameras,calibration,options);
+    if(!options.rgbDirectColor)
+        refineMapRgbCameras(cameras,lidarTiles,calibration,options,cache,stats);
+    std::vector<DiskVoxelFusion::SpatialChunk> coloredTiles;
+    stats.sourceImagePoints.clear();stats.afterSurface=0;
+    const auto& colorGeometry = options.rgbFromLidarGeometry ? lidarTiles : rgbTiles;
+    for(std::size_t tileId=0;tileId<colorGeometry.size();++tileId) {
+        const auto& tile=colorGeometry[tileId];auto points=DiskVoxelFusion::readChunk(tile.path);
+        if(options.rgbFromLidarGeometry && std::abs(options.mapVoxel-options.lidarMapVoxel)>1e-7f)
+            points=reduceVoxels(points,options.mapVoxel,true);
+        std::vector<double> scores(points.size(),-1.0);
+        std::vector<std::uint32_t> pairedImages;
+        if(options.rgbDirectColor) {
+            pairedImages.reserve(points.size());
+            for(const auto& point:points) pairedImages.push_back(point.sourceImage);
+        }
+        stats.mapReprojectionCandidates+=points.size();
+        for(const auto& camera:cameras) {
+            if(!rgbCameraSeesTile(camera,tile.key,options.denoiseTileSize,calibration)) continue;
+            QImage image;double sharpness=0;
+            if(!cache.get(camera.image,image,sharpness)) throw std::runtime_error("cannot decode selected RGB keyframe");
+            std::vector<float> depths;
+            if(options.rgbOcclusionCheck) {
+                depths.resize(static_cast<std::size_t>(image.width()*image.height()));
+                std::ifstream depthFile(camera.depth,std::ios::binary);
+                depthFile.read(reinterpret_cast<char*>(depths.data()),static_cast<std::streamsize>(depths.size()*sizeof(float)));
+                if(!depthFile) throw std::runtime_error("cannot read accumulated visibility buffer");
+            }
+            for(std::size_t i=0;i<points.size();++i) {
+                auto& point=points[i];
+                if(options.rgbDirectColor && scores[i]>=2.) continue;
+                if(options.rgbDirectColor && scores[i]>=1. && camera.sourceImage!=pairedImages[i]) continue;
+                const Vec3f world(point.x,point.y,point.z);
+                const Vec3f toward=camera.position-world;
+                const Vec3f originalView(point.vx,point.vy,point.vz);
+                if(!options.rgbDirectColor && originalView.norm()>.2f && toward.normalized().dot(originalView.normalized())<.0f) continue;
+                const Vec3f local=(camera.lidarFromWorld*Eigen::Vector4f(point.x,point.y,point.z,1)).head<3>();
+                ImageProjection p;
+                if(!projectToImage(image,local,calibration,p)) continue;
+                if(options.rgbOcclusionCheck && !isVisibleInImage(p,depths,image.width(),image.height())) {
+                    ++stats.mapReprojectionOccludedTests;continue;
+                }
+                // Use the original time-paired image, or the first projecting
+                // image if that image has no valid pixel here. No colour blend,
+                // local quality ranking, pose polish or exposure transfer.
+                const double score=options.rgbDirectColor ?
+                    (camera.sourceImage==pairedImages[i] ? 2. : 1.) : mapRgbViewScore(camera,p,calibration);
+                if(score<=scores[i]) continue;
+                std::array<std::uint8_t,3> rgb{};
+                if(!sampleRgbAt(image,p,rgb)) continue;
+                scores[i]=score;
+                point.r=options.rgbDirectColor ? rgb[0] : static_cast<float>(std::clamp(camera.gain*rgb[0]+camera.bias,0.,255.));
+                point.g=options.rgbDirectColor ? rgb[1] : static_cast<float>(std::clamp(camera.gain*rgb[1]+camera.bias,0.,255.));
+                point.b=options.rgbDirectColor ? rgb[2] : static_cast<float>(std::clamp(camera.gain*rgb[2]+camera.bias,0.,255.));
+                point.sourceImage=camera.sourceImage;point.weight=static_cast<float>(score);
+            }
+        }
+        std::vector<WeightedPoint> colored;colored.reserve(points.size());
+        for(std::size_t i=0;i<points.size();++i) {
+            if(scores[i]<0) {++stats.mapReprojectionUnseen;continue;}
+            colored.push_back(points[i]);++stats.sourceImagePoints[points[i].sourceImage];
+        }
+        const fs::path path=scratch/("reprojected_"+std::to_string(tileId)+".vxf");
+        DiskVoxelFusion::writeStandaloneChunk(path,colored);
+        coloredTiles.push_back({tile.key,path,static_cast<std::uint64_t>(colored.size())});
+        stats.afterSurface+=colored.size();
+        std::cout << "final RGB tile " << tileId+1 << '/' << colorGeometry.size() << std::endl;
+    }
+    writePlyChunksAtomic(options.output,coloredTiles,stats.afterSurface,options.exportNormals,options.normalRadius);
+    for(const auto& tile:coloredTiles) fs::remove(tile.path);
+    for(const auto& camera:cameras) fs::remove(camera.depth);
+    std::cout << "final-map RGB reprojection: " << stats.afterSurface << " colored; "
+              << stats.mapReprojectionUnseen << " without a visible colour view; "
+              << stats.mapReprojectionOccludedTests << " occluded projections rejected" << std::endl;
+}
+
 class AtomicTextFile {
 public:
     explicit AtomicTextFile(fs::path destination)
@@ -3614,6 +4514,289 @@ private:
     std::ofstream stream_;
     bool committed_{};
 };
+
+void refineMapRgbCameras(std::vector<MapRgbCamera>& cameras,
+                         const std::vector<DiskVoxelFusion::SpatialChunk>& tiles,
+                         const Calibration& calibration,const Options& options,
+                         ImageCache& cache,StreamingProductStats& stats) {
+    AtomicTextFile audit(options.output.parent_path()/"rgb_photometric_windows.csv");
+    audit.stream()<<"first_image,last_image,accepted,reason,pairs,training,tuning,validation,tuning_mean_before,tuning_mean_after,step_scale,heldout_mean_before,heldout_mean_after,heldout_p90_before,heldout_p90_after,max_translation_m,max_rotation_deg,changed_frames\n";
+    AtomicTextFile geometryAudit(options.output.parent_path()/"rgb_geometric_windows.csv");
+    geometryAudit.stream()<<"first_image,last_image,accepted,reason,attempted,matches,training,tuning,validation,step_scale,heldout_mean_px_before,heldout_mean_px_after,heldout_p90_px_before,heldout_p90_px_after,max_translation_m,max_rotation_deg,changed_frames,patch_rejected,ambiguous,curvature_rejected,cycle_rejected,eligible_frames,affected_matches,training_mean_px_before,training_mean_px_after,tuning_mean_px_before,tuning_mean_px_after\n";
+    const auto initial=cameras;
+    if((options.rgbPhotometricRefinement||options.rgbGeometricRefinement)&&cameras.size()>=3) {
+        std::uint64_t count=0;for(const auto& tile:tiles)count+=tile.count;
+        constexpr std::uint64_t limit=100000;
+        const auto stride=std::max<std::uint64_t>(1,(count+limit-1)/limit);
+        std::vector<Eigen::Vector3f> world;world.reserve(static_cast<std::size_t>(std::min(count,limit)));
+        std::uint64_t ordinal=0;
+        for(const auto& tile:tiles)for(const auto& p:DiskVoxelFusion::readChunk(tile.path))
+            if(ordinal++%stride==0)world.emplace_back(p.x,p.y,p.z);
+        offline_rgb::CameraModel model{calibration.imageWidth,calibration.imageHeight,
+            calibration.fx,calibration.fy,calibration.cx,calibration.cy,calibration.distortion};
+        Mat4d cameraFromLidar=Mat4d::Identity();
+        cameraFromLidar.block<3,3>(0,0)=calibration.lidarToCameraR;
+        cameraFromLidar.block<3,1>(0,3)=calibration.lidarToCameraT;
+        // Jointly link up to 96 selected cameras across the former 16-photo
+        // boundaries. Windows remain bounded; a camera receives at most one
+        // geometric correction; cumulative bounds use its original LiDAR trajectory.
+        constexpr std::size_t geometryWindow=96,photometricWindow=16;
+        const auto loadFrames=[&](std::size_t begin,std::size_t end,std::vector<offline_rgb::Frame>& frames) {
+            frames.clear();frames.reserve(end-begin);
+            for(std::size_t i=begin;i<end;++i) {
+                const auto& camera=cameras[i];QImage image;double sharpness=0;
+                if(!cache.get(camera.image,image,sharpness)||!fs::exists(camera.depth)||
+                   image.width()!=model.width||image.height()!=model.height)return false;
+                offline_rgb::Frame frame;frame.id=camera.sourceImage;
+                frame.worldToCamera=cameraFromLidar*camera.lidarFromWorld.cast<double>();
+                frame.gain=camera.gain;frame.bias=camera.bias;
+                const auto pixels=static_cast<std::size_t>(model.width)*model.height;
+                frame.gray.resize(pixels);frame.depth.resize(pixels);
+                for(int y=0;y<model.height;++y) {
+                    const auto* row=image.constScanLine(y);
+                    for(int x=0;x<model.width;++x)
+                        frame.gray[static_cast<std::size_t>(y*model.width+x)]=
+                            .299f*row[x*3]+.587f*row[x*3+1]+.114f*row[x*3+2];
+                }
+                std::ifstream input(camera.depth,std::ios::binary);
+                input.read(reinterpret_cast<char*>(frame.depth.data()),static_cast<std::streamsize>(pixels*sizeof(float)));
+                if(!input)return false;
+                frames.push_back(std::move(frame));
+            }
+            return true;
+        };
+        const auto applyFrames=[&](std::size_t begin,const std::vector<offline_rgb::Frame>& frames) {
+            for(std::size_t j=0;j<frames.size();++j) {
+                auto& camera=cameras[begin+j];const auto& frame=frames[j];
+                const Mat4d previous=cameraFromLidar*camera.lidarFromWorld.cast<double>();
+                // Preserve the original float transform exactly for untouched
+                // anchors and exposure-only changes; avoid inverse round trips.
+                if((previous-frame.worldToCamera).norm()>1e-10) {
+                    camera.lidarFromWorld=(cameraFromLidar.inverse()*frame.worldToCamera).cast<float>();
+                    const Mat4d worldFromCamera=frame.worldToCamera.inverse();
+                    camera.position=worldFromCamera.block<3,1>(0,3).cast<float>();
+                }
+                camera.gain=frame.gain;camera.bias=frame.bias;
+            }
+        };
+        if(options.rgbPhotometricRefinement)
+        // Illumination can change locally. Keep exposure validation in small
+        // windows so one poorly observed region cannot veto unrelated photos.
+        for(std::size_t begin=0;begin<cameras.size();begin+=photometricWindow) {
+            const auto end=std::min(begin+photometricWindow,cameras.size());
+            std::vector<offline_rgb::Frame> frames;
+            const bool readable=loadFrames(begin,end,frames);
+            offline_rgb::Report report;
+            if(readable) {
+                offline_rgb::Config config;config.exposure=options.rgbExposureCorrection;
+                report=offline_rgb::refine(frames,world,model,config);
+            } else report.reason="missing_image_or_depth";
+            ++stats.rgbRefinementWindows;
+            if(report.accepted) {
+                ++stats.rgbRefinementAccepted;stats.rgbRefinedCameras+=report.changedFrames;
+                applyFrames(begin,frames);
+            }
+            audit.stream()<<cameras[begin].sourceImage<<','<<cameras[end-1].sourceImage<<','
+                <<report.accepted<<','<<report.reason<<','<<report.pairs<<','<<report.training<<','
+                <<report.tuning<<','<<report.validation<<','<<report.tuningBefore<<','<<report.tuningAfter<<','
+                <<report.acceptedScale<<','<<report.beforeMean<<','<<report.afterMean<<','
+                <<report.beforeP90<<','<<report.afterP90<<','<<report.maxTranslation<<','
+                <<report.maxRotationDeg<<','<<report.changedFrames<<'\n';
+            std::cout<<"RGB photometric window "<<begin+1<<'-'<<end<<": "<<report.reason
+                     <<"; held-out intensity "<<report.beforeMean<<" -> "<<report.afterMean<<std::endl;
+        }
+        if(stats.rgbRefinementAccepted)buildMapRgbDepths(tiles,cameras,calibration,options);
+        // Geometric polishing follows the accepted photometric result. Failure
+        // preserves that result; cumulative bounds use original LiDAR poses.
+        if(options.rgbGeometricRefinement) {
+            for(std::size_t begin=0;begin<cameras.size();begin+=geometryWindow) {
+                const auto end=std::min(begin+geometryWindow,cameras.size());
+                std::vector<offline_rgb::Frame> frames;offline_rgb::GeometryReport report;
+                if(loadFrames(begin,end,frames)) {
+                    offline_rgb::Config config;
+                    for(std::size_t i=begin;i<end;++i)
+                        config.referenceWorldToCamera.push_back(cameraFromLidar*initial[i].lidarFromWorld.cast<double>());
+                    report=offline_rgb::refineGeometry(frames,world,model,config);
+                }
+                else report.reason="missing_image_or_depth";
+                ++stats.rgbGeometryWindows;
+                if(report.accepted) {
+                    ++stats.rgbGeometryAccepted;stats.rgbGeometryCameras+=report.changedFrames;
+                    applyFrames(begin,frames);
+                }
+                geometryAudit.stream()<<cameras[begin].sourceImage<<','<<cameras[end-1].sourceImage<<','
+                    <<report.accepted<<','<<report.reason<<','<<report.attempted<<','<<report.matches<<','
+                    <<report.training<<','<<report.tuning<<','<<report.validation<<','<<report.acceptedScale<<','
+                    <<report.beforeMean<<','<<report.afterMean<<','<<report.beforeP90<<','<<report.afterP90<<','
+                    <<report.maxTranslation<<','<<report.maxRotationDeg<<','<<report.changedFrames<<','
+                    <<report.patchRejected<<','<<report.ambiguous<<','<<report.curvatureRejected<<','<<report.cycleRejected<<','
+                    <<report.eligibleFrames<<','<<report.optimizedMatches<<','<<report.trainingBefore<<','<<report.trainingAfter<<','
+                    <<report.tuningBefore<<','<<report.tuningAfter<<'\n';
+                std::cout<<"RGB geometric window "<<begin+1<<'-'<<end<<": "<<report.reason
+                    <<"; verified matches "<<report.matches<<"; held-out pixels "<<report.beforeMean<<" -> "<<report.afterMean<<std::endl;
+            }
+            if(stats.rgbGeometryAccepted)buildMapRgbDepths(tiles,cameras,calibration,options);
+        }
+    }
+    audit.commit();
+    geometryAudit.commit();
+    AtomicTextFile poses(options.output.parent_path()/"rgb_refined_camera_poses.csv");
+    poses.stream()<<"source_image,image_file,lidar_tx,lidar_ty,lidar_tz,lidar_qx,lidar_qy,lidar_qz,lidar_qw,gain,bias,translation_correction_m,rotation_correction_deg\n"<<std::setprecision(17);
+    for(std::size_t i=0;i<cameras.size();++i) {
+        const auto& camera=cameras[i];const Mat4d pose=camera.lidarFromWorld.cast<double>().inverse();
+        const Mat4d prior=initial[i].lidarFromWorld.cast<double>().inverse();
+        const Eigen::Quaterniond q(pose.block<3,3>(0,0));
+        poses.stream()<<camera.sourceImage<<",\""<<camera.image.generic_string()<<"\","
+            <<pose(0,3)<<','<<pose(1,3)<<','<<pose(2,3)<<','<<q.x()<<','<<q.y()<<','<<q.z()<<','<<q.w()<<','
+            <<camera.gain<<','<<camera.bias<<','<<(pose.block<3,1>(0,3)-prior.block<3,1>(0,3)).norm()<<','
+            <<Eigen::AngleAxisd(pose.block<3,3>(0,0)*prior.block<3,3>(0,0).transpose()).angle()*180./kPi<<'\n';
+    }
+    poses.commit();
+}
+
+void writeFusionStats(const fs::path& path, const StreamingProductStats& lidar,
+                       const StreamingProductStats& rgb, const Options& options) {
+    AtomicTextFile file(path);
+    auto& out = file.stream();
+    out << "{\n  \"surface_fusion_enabled\": " << (options.surfaceFusion ? "true" : "false")
+        << ",\n  \"surface_mode\": \"" << (options.surface.reconstructSurface ? "sheets" : "legacy") << "\""
+        << ",\n  \"surface_reconstruction_radius_m\": " << options.surface.reconstructionRadius
+        << ",\n  \"surface_reconstruction_displacement_limit_m\": " << options.surface.reconstructionMaxDisplacement
+        << ",\n  \"surface_reconstruction_strength\": " << options.surface.reconstructionStrength
+        << ",\n  \"surface_reconstruction_models\": " << lidar.surface.reconstructionModels
+        << ",\n  \"surface_reconstruction_ambiguous_points\": " << lidar.surface.reconstructionAmbiguous
+        << ",\n  \"surface_wide_support\": " << (options.surface.reconstructionWideSupport ? "true" : "false")
+        << ",\n  \"surface_multiscale\": " << (options.surface.reconstructionMultiscale ? "true" : "false")
+        << ",\n  \"surface_fine_guard\": " << (options.surface.reconstructionFineGuard ? "true" : "false")
+        << ",\n  \"surface_details\": " << (options.surface.reconstructionDetails ? "true" : "false")
+        << ",\n  \"surface_layers_experimental\": " << (options.surface.reconstructionLayers ? "true" : "false")
+        << ",\n  \"surface_layer_models\": " << lidar.surface.layerModels
+        << ",\n  \"surface_layer_corrected\": " << lidar.surface.layerCorrected
+        << ",\n  \"surface_layer_ambiguous\": " << lidar.surface.layerAmbiguous
+        << ",\n  \"surface_detail_models\": " << lidar.surface.detailModels
+        << ",\n  \"surface_detail_corrected\": " << lidar.surface.detailCorrected
+        << ",\n  \"surface_corners_experimental\": " << (options.surface.reconstructionCorners ? "true" : "false")
+        << ",\n  \"surface_corner_models\": " << lidar.surface.cornerModels
+        << ",\n  \"surface_corner_corrected\": " << lidar.surface.cornerCorrected
+        << ",\n  \"surface_no_support\": " << lidar.surface.reconstructionNoSupport
+        << ",\n  \"surface_normal_conflict\": " << lidar.surface.reconstructionNormalConflict
+        << ",\n  \"surface_depth_conflict\": " << lidar.surface.reconstructionDepthConflict
+        << ",\n  \"surface_structure_protected\": " << lidar.surface.reconstructionProtected
+        << ",\n  \"surface_displacement_limited\": " << lidar.surface.reconstructionLimited
+        << ",\n  \"surface_cleanup_enabled\": " << (options.surface.cleanup ? "true" : "false")
+        << ",\n  \"surface_radius_m\": " << options.surface.radius
+        << ",\n  \"surface_strength\": " << options.surface.strength
+        << ",\n  \"surface_displacement_limit_m\": " << options.surface.maxDisplacement
+        << ",\n  \"lidar_points_before_surface\": " << lidar.afterDenoise
+        << ",\n  \"lidar_output_points\": " << lidar.afterSurface
+        << ",\n  \"intensity_auto_range\": " << (options.intensityAuto?"true":"false")
+        << ",\n  \"intensity_display_min\": " << lidar.intensityRange.low
+        << ",\n  \"intensity_display_max\": " << lidar.intensityRange.high
+        << ",\n  \"intensity_valid_points\": " << lidar.intensityRange.valid
+        << ",\n  \"rgb_output_points\": " << rgb.afterSurface
+        << ",\n  \"rgb_photometric_refinement_enabled\": " << (options.rgbPhotometricRefinement?"true":"false")
+        << ",\n  \"rgb_geometric_refinement_enabled\": " << (options.rgbGeometricRefinement?"true":"false")
+        << ",\n  \"rgb_geometric_windows\": " << rgb.rgbGeometryWindows
+        << ",\n  \"rgb_geometric_accepted_windows\": " << rgb.rgbGeometryAccepted
+        << ",\n  \"rgb_geometric_changed_cameras\": " << rgb.rgbGeometryCameras
+        << ",\n  \"rgb_photometric_windows\": " << rgb.rgbRefinementWindows
+        << ",\n  \"rgb_photometric_accepted_windows\": " << rgb.rgbRefinementAccepted
+        << ",\n  \"rgb_photometric_changed_cameras\": " << rgb.rgbRefinedCameras
+        << ",\n  \"surface_corrected\": " << lidar.surface.corrected
+        << ",\n  \"surface_rejected\": " << lidar.surface.rejected
+        << ",\n  \"surface_unchanged\": " << lidar.surface.unchanged
+        << ",\n  \"surface_mean_displacement_m\": "
+        << (lidar.surface.corrected ? lidar.surface.displacementSum /
+            static_cast<double>(lidar.surface.corrected) : 0.0)
+        << ",\n  \"surface_max_displacement_m\": " << lidar.surface.maxDisplacement
+        << ",\n  \"rgb_surface_fusion_enabled\": " << (rgb.surfaceApplied ? "true" : "false")
+        << ",\n  \"rgb_surface_cleanup_enabled\": false"
+        << ",\n  \"rgb_from_final_lidar_geometry\": " << (options.rgbFromLidarGeometry ? "true" : "false")
+        << ",\n  \"rgb_surface_corrected\": " << rgb.surface.corrected
+        << ",\n  \"rgb_surface_rejected\": " << rgb.surface.rejected
+        << ",\n  \"rgb_surface_unchanged\": " << rgb.surface.unchanged
+        << ",\n  \"rgb_surface_mean_displacement_m\": "
+        << (rgb.surface.corrected ? rgb.surface.displacementSum /
+            static_cast<double>(rgb.surface.corrected) : 0.0)
+        << ",\n  \"rgb_surface_max_displacement_m\": " << rgb.surface.maxDisplacement
+        << "\n}\n";
+    file.commit();
+}
+
+void exportContributingRgbImages(const fs::path& outputDir,
+                                const std::vector<RgbMeta>& images,
+                                const StreamingProductStats& stats) {
+    const fs::path destination = outputDir / "rgb_keyframes";
+    const fs::path pending = outputDir / "rgb_keyframes.pending";
+    if (fs::exists(destination) || fs::exists(pending)) {
+        throw std::runtime_error("RGB photo export already exists; use a new output directory: " + destination.string());
+    }
+    fs::create_directories(pending);
+    AtomicTextFile manifest(pending / "frames.csv");
+    auto& out = manifest.stream();
+    out << "image_file,source_file,image_stamp_ns,receive_stamp_ns,final_rgb_point_count\n";
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        const auto found = stats.sourceImagePoints.find(static_cast<std::uint32_t>(i + 1));
+        if (found == stats.sourceImagePoints.end() || !found->second) continue;
+        const auto& image = images[i];
+        const std::string filename = std::to_string(i + 1) + "_" + image.image.filename().string();
+        fs::copy_file(image.image, pending / filename);
+        if (fs::file_size(image.image) != fs::file_size(pending / filename)) {
+            throw std::runtime_error("incomplete RGB keyframe copy: " + filename);
+        }
+        out << '"' << filename << "\",\"" << image.image.generic_string() << "\","
+            << image.imageStampNs << ',' << image.receiveNs << ',' << found->second << '\n';
+    }
+    manifest.commit();
+    fs::rename(pending, destination);
+}
+
+void writePointRetentionSvg(const fs::path& path, const StreamingProductStats& lidar,
+                            const StreamingProductStats& rgb) {
+    const std::uint64_t scale = std::max<std::uint64_t>(1,
+        std::max({lidar.beforeIsolation, rgb.beforeIsolation, rgb.afterSurface}));
+    AtomicTextFile file(path);
+    auto& out = file.stream();
+    out << std::fixed << std::setprecision(1)
+        << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1100\" height=\"520\" viewBox=\"0 0 1100 520\">\n"
+        << "<rect width=\"1100\" height=\"520\" fill=\"#ffffff\"/>\n"
+        << "<text x=\"70\" y=\"48\" font-family=\"Arial,sans-serif\" font-size=\"25\" font-weight=\"bold\" fill=\"#18212f\">Point retention through final filtering</text>\n"
+        << "<text x=\"70\" y=\"75\" font-family=\"Arial,sans-serif\" font-size=\"14\" fill=\"#526070\">Measured fused voxel counts; bars share one absolute scale</text>\n";
+    const auto draw = [&](const char* label, const StreamingProductStats& stats,
+                          double top, const char* color) {
+        out << "<text x=\"70\" y=\"" << top << "\" font-family=\"Arial,sans-serif\" font-size=\"19\" font-weight=\"bold\" fill=\"#263548\">"
+            << label << "</text>\n";
+        std::array<std::pair<const char*, std::uint64_t>, 5> stages{{
+            {"Fused", stats.beforeIsolation}, {"Isolation", stats.afterIsolation},
+            {"Edge-aware", stats.afterEdgePlane}, {"Statistical", stats.afterDenoise},
+            {"Surface", stats.afterSurface}}};
+        const bool directReprojection = stats.mapReprojectionCandidates > 0 && stats.beforeIsolation == 0;
+        if (directReprojection) stages = {{{"Visible RGB", stats.afterSurface}, {"Not run", 0},
+                                         {"Not run", 0}, {"Not run", 0}, {"Final RGB", stats.afterSurface}}};
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            const double y = top + 18.0 + static_cast<double>(i) * 34.0;
+            const double barWidth = 620.0 * static_cast<double>(stages[i].second) /
+                                    static_cast<double>(scale);
+            const auto denominator = directReprojection ? stats.mapReprojectionCandidates : stats.beforeIsolation;
+            const double percent = denominator == 0 ? 0.0 :
+                100.0 * static_cast<double>(stages[i].second) /
+                static_cast<double>(denominator);
+            out << "<text x=\"70\" y=\"" << y + 14.0
+                << "\" font-family=\"Arial,sans-serif\" font-size=\"14\" fill=\"#526070\">"
+                << stages[i].first << "</text>\n"
+                << "<rect x=\"175\" y=\"" << y << "\" width=\"620\" height=\"20\" fill=\"#eef2f5\"/>\n"
+                << "<rect x=\"175\" y=\"" << y << "\" width=\"" << barWidth
+                << "\" height=\"20\" fill=\"" << color << "\"/>\n"
+                << "<text x=\"810\" y=\"" << y + 15.0
+                << "\" font-family=\"Arial,sans-serif\" font-size=\"14\" fill=\"#263548\">"
+                << stages[i].second << " (" << percent << "%)</text>\n";
+        }
+    };
+    draw("LiDAR", lidar, 116.0, "#158d9d");
+    draw("RGB", rgb, 312.0, "#cf8144");
+    out << "</svg>\n";
+    file.commit();
+}
 
 void reportPreviewFailure(const std::string& error) noexcept {
     static std::size_t failures = 0;
@@ -3662,17 +4845,56 @@ void writePreviewErrorArtifact(const fs::path& directory, const std::string& mes
     }
 }
 
-bool writePreviewPly(const fs::path& path, const CloudPtr& cloud,
-                     double nearRange, double farRange, std::string& error) noexcept {
+bool writePreviewPly(const fs::path& path, const std::vector<offline_preview::Point>& cloud,
+                     const Options& options, std::string& error) noexcept {
     const fs::path temporary = path.string() + ".tmp";
     std::vector<WeightedPoint> points;
     try {
-        points.reserve(cloud ? cloud->size() : 0);
-        if (cloud) {
-            for (const auto& point : *cloud) {
-                const auto color = depthPseudoColor(
-                    std::sqrt(point.x * point.x + point.y * point.y + point.z * point.z),
-                    nearRange, farRange);
+        // Preview data is already bounded. Rebuild only every three seconds;
+        // interaction and registration never wait for a full-map segmentation.
+        static std::unique_ptr<offline_segment::Model> previewSegments;
+        static auto lastSegmentUpdate = std::chrono::steady_clock::time_point{};
+        static fs::path lastPreviewDirectory;
+        const bool edgeRegions = options.lidarColorMode == "edges" || options.lidarColorMode == "segments";
+        if(options.lidarColorMode=="reflectivity"&&options.intensityAuto&&
+           !options.previewIntensityLocked&&!cloud.empty()) {
+            offline_intensity::Histogram histogram;
+            for(const auto& p:cloud)histogram.add(p.intensity);
+            const auto range=histogram.range();
+            if(range.valid>=2000) {
+                options.previewIntensityLow=range.low;options.previewIntensityHigh=range.high;
+                options.previewIntensityLocked=true;
+            }
+        }
+        const double intensityLow=options.intensityAuto&&options.previewIntensityLocked?
+            options.previewIntensityLow:options.intensityLow;
+        const double intensityHigh=options.intensityAuto&&options.previewIntensityLocked?
+            options.previewIntensityHigh:options.intensityHigh;
+        if (edgeRegions && !cloud.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!previewSegments || lastPreviewDirectory != path.parent_path() ||
+                now - lastSegmentUpdate >= std::chrono::seconds(3)) {
+                offline_segment::Config c;
+                c.voxel = 0.06; c.normalRadius = 0.18; c.connectionRadius = 0.15;
+                c.maxModelCells = 50000;
+                auto next = std::make_unique<offline_segment::Model>(c);
+                for (const auto& p : cloud) next->add(p.x,p.y,p.z);
+                next->finish();
+                previewSegments = std::move(next);
+                lastSegmentUpdate = now;
+                lastPreviewDirectory = path.parent_path();
+            }
+        }
+        points.reserve(cloud.size());
+        {
+            for (const auto& point : cloud) {
+                const Vec3f position(point.x, point.y, point.z);
+                const auto color = edgeRegions && previewSegments
+                    ? previewSegments->color(point.x, point.y, point.z)
+                    : options.lidarColorMode == "reflectivity"
+                    ? offline_intensity::color(point.intensity, intensityLow,
+                                               intensityHigh, options.intensityGray)
+                    : lidarPseudoColor(position, 0, options);
                 points.push_back({point.x, point.y, point.z, color[0], color[1], color[2], 1});
             }
         }
@@ -3693,10 +4915,10 @@ bool writePreviewPly(const fs::path& path, const CloudPtr& cloud,
     }
 }
 
-bool writePreviewArtifacts(const fs::path& directory, const CloudPtr& cloud,
+bool writePreviewArtifacts(const fs::path& directory, const std::vector<offline_preview::Point>& cloud,
                            const std::vector<TrajectoryRow>& trajectory,
                            std::size_t processed, std::size_t total,
-                           const char* phase, double nearRange, double farRange) noexcept {
+                           const char* phase, const Options& options) noexcept {
     try {
         fs::create_directories(directory);
         static std::uint64_t sequence = 0;
@@ -3708,7 +4930,7 @@ bool writePreviewArtifacts(const fs::path& directory, const CloudPtr& cloud,
         const std::string cloudName = "preview_" + std::to_string(slot) + ".ply";
         const std::string trajectoryName = "preview_trajectory_" + std::to_string(slot) + ".csv";
         std::string error;
-        if (!writePreviewPly(directory / cloudName, cloud, nearRange, farRange, error)) {
+        if (!writePreviewPly(directory / cloudName, cloud, options, error)) {
             reportPreviewFailure(error);
             return false;
         }
@@ -3761,7 +4983,7 @@ bool writePreviewArtifacts(const fs::path& directory, const CloudPtr& cloud,
                 << "  \"processed\": " << processed << ",\n"
                 << "  \"total\": " << total << ",\n"
                 << "  \"progress_percent\": " << progress << ",\n"
-                << "  \"points\": " << (cloud ? cloud->size() : 0) << "\n}\n";
+                << "  \"points\": " << cloud.size() << "\n}\n";
             out.flush();
             if (!out) throw std::runtime_error("cannot finalize " + stateTmp.string());
         }
@@ -3869,6 +5091,36 @@ void writeTrajectory(const fs::path& path, const std::vector<TrajectoryRow>& row
             << (row.accepted ? 1 : 0) << ',' << row.reason << '\n';
     }
     file.commit();
+}
+
+void writeMetricPoseExports(const fs::path& outputDir,
+                            const std::vector<AcceptedScan>& accepted,
+                            const std::vector<RgbMeta>& images,
+                            const RgbPoseTimeline& timeline) {
+    // XYZ-only trajectory.csv is a diagnostic chart, not a reusable SLAM
+    // trajectory. Preserve the scan-end SE(3) and each exposure's LiDAR pose.
+    AtomicTextFile scans(outputDir / "trajectory_se3.csv");
+    auto& a=scans.stream();
+    a<<"scan_index,scan_end_ns,tx,ty,tz,qx,qy,qz,qw,fitness,rmse\n"<<std::setprecision(17);
+    for(const auto& scan:accepted) {
+        if(scan.lioMotion.empty()) continue;
+        const Mat4d pose=scan.optimizedPose.cast<double>();
+        const Eigen::Quaterniond q(pose.block<3,3>(0,0));
+        a<<scan.scanIndex<<','<<scan.lioMotion.back().stamp_ns<<','
+         <<pose(0,3)<<','<<pose(1,3)<<','<<pose(2,3)<<','
+         <<q.x()<<','<<q.y()<<','<<q.z()<<','<<q.w()<<','<<scan.fitness<<','<<scan.rmse<<'\n';
+    }
+    scans.commit();
+    AtomicTextFile photos(outputDir / "camera_poses.csv");auto& b=photos.stream();
+    b<<"image_file,image_stamp_ns,aligned_stamp_ns,lidar_tx,lidar_ty,lidar_tz,lidar_qx,lidar_qy,lidar_qz,lidar_qw\n"<<std::setprecision(17);
+    for(const auto& image:images) {
+        Mat4d pose;if(!timeline.poseAt(image.alignedReceiveNs,pose)) continue;
+        const Eigen::Quaterniond q(pose.block<3,3>(0,0));
+        b<<'"'<<image.image.generic_string()<<"\","<<image.imageStampNs<<','<<image.alignedReceiveNs<<','
+         <<pose(0,3)<<','<<pose(1,3)<<','<<pose(2,3)<<','
+         <<q.x()<<','<<q.y()<<','<<q.z()<<','<<q.w()<<'\n';
+    }
+    photos.commit();
 }
 
 double niceGridStep(double target) {
@@ -4180,10 +5432,12 @@ Vec6d poseGraphResidual(const Mat4f& a, const Mat4f& b, const Mat4f& measurement
     return result;
 }
 
-void optimizeSe3PoseGraphEigen(std::vector<Mat4f>& poses, const std::vector<PoseGraphEdge>& edges) {
+void optimizeSe3PoseGraphEigen(std::vector<Mat4f>& poses, const std::vector<PoseGraphEdge>& edges,
+                               const std::vector<bool>& fixed = {}) {
     if (poses.size() < 2 || edges.empty()) return;
     const std::size_t count = poses.size();
-    // First pose is fixed. Numeric SE(3) Jacobians keep the optimizer correct
+    const auto isFixed = [&](std::size_t i) { return i == 0 || (i < fixed.size() && fixed[i]); };
+    // First pose and verified static keyframes are fixed. Numeric SE(3) Jacobians keep the optimizer correct
     // for both rotation and translation residuals; sparse LDLT keeps memory
     // bounded for hour-long captures.
     const int dimension = static_cast<int>((count - 1) * 6);
@@ -4217,14 +5471,14 @@ void optimizeSe3PoseGraphEigen(std::vector<Mat4f>& poses, const std::vector<Pose
                 jacB.col(column) = (poseGraphResidual(baseA, applySe3Left(baseB, delta), edge.measurement) - residual) / epsilon;
             }
             auto addBlock = [&](int node, const Eigen::Matrix<double, 6, 6>& block) {
-                if (node == 0) return;
+                if (isFixed(node)) return;
                 const int rowBase = (node - 1) * 6;
                 for (int row = 0; row < 6; ++row) for (int column = 0; column < 6; ++column) {
                     triplets.emplace_back(rowBase + row, rowBase + column, weight * block(row, column));
                 }
             };
             auto addCross = [&](int rowNode, int columnNode, const Eigen::Matrix<double, 6, 6>& block) {
-                if (rowNode == 0 || columnNode == 0) return;
+                if (isFixed(rowNode) || isFixed(columnNode)) return;
                 const int rowBase = (rowNode - 1) * 6;
                 const int columnBase = (columnNode - 1) * 6;
                 for (int row = 0; row < 6; ++row) for (int column = 0; column < 6; ++column) {
@@ -4235,8 +5489,8 @@ void optimizeSe3PoseGraphEigen(std::vector<Mat4f>& poses, const std::vector<Pose
             addBlock(edge.b, jacB.transpose() * jacB);
             addCross(edge.a, edge.b, jacA.transpose() * jacB);
             addCross(edge.b, edge.a, jacB.transpose() * jacA);
-            if (edge.a != 0) rhs.segment<6>((edge.a - 1) * 6) -= weight * jacA.transpose() * residual;
-            if (edge.b != 0) rhs.segment<6>((edge.b - 1) * 6) -= weight * jacB.transpose() * residual;
+            if (!isFixed(edge.a)) rhs.segment<6>((edge.a - 1) * 6) -= weight * jacA.transpose() * residual;
+            if (!isFixed(edge.b)) rhs.segment<6>((edge.b - 1) * 6) -= weight * jacB.transpose() * residual;
         }
         constexpr double damping = 1e-4;
         for (int i = 0; i < dimension; ++i) triplets.emplace_back(i, i, damping);
@@ -4249,6 +5503,7 @@ void optimizeSe3PoseGraphEigen(std::vector<Mat4f>& poses, const std::vector<Pose
         if (solver.info() != Eigen::Success || !solution.allFinite()) throw std::runtime_error("pose graph solve failed");
         double largest = 0.0;
         for (std::size_t node = 1; node < count; ++node) {
+            if (isFixed(node)) continue;
             Vec6d increment = solution.segment<6>(static_cast<int>((node - 1) * 6));
             const double scale = std::min(1.0, 0.25 / std::max(0.25, increment.norm()));
             increment *= scale;
@@ -4305,7 +5560,8 @@ struct CeresSe3EdgeCost {
 };
 
 void optimizeSe3PoseGraphCeres(std::vector<Mat4f>& poses,
-                               const std::vector<PoseGraphEdge>& edges) {
+                               const std::vector<PoseGraphEdge>& edges,
+                               const std::vector<bool>& fixed = {}) {
     if (poses.size() < 2 || edges.empty()) return;
     const std::size_t count = poses.size();
     std::vector<std::array<double, 4>> quaternions(count);
@@ -4323,8 +5579,10 @@ void optimizeSe3PoseGraphCeres(std::vector<Mat4f>& poses,
         problem.AddParameterBlock(translations[i].data(), 3);
         problem.SetManifold(quaternions[i].data(), new ceres::QuaternionManifold());
     }
-    problem.SetParameterBlockConstant(quaternions.front().data());
-    problem.SetParameterBlockConstant(translations.front().data());
+    for (std::size_t i = 0; i < count; ++i) if (i == 0 || (i < fixed.size() && fixed[i])) {
+        problem.SetParameterBlockConstant(quaternions[i].data());
+        problem.SetParameterBlockConstant(translations[i].data());
+    }
 
     for (const auto& edge : edges) {
         if (edge.a < 0 || edge.b < 0 || edge.a >= static_cast<int>(count) ||
@@ -4376,6 +5634,7 @@ void optimizeSe3PoseGraphCeres(std::vector<Mat4f>& poses,
               << " initial_cost=" << summary.initial_cost
               << " final_cost=" << summary.final_cost << '\n';
     for (std::size_t i = 0; i < count; ++i) {
+        if (i == 0 || (i < fixed.size() && fixed[i])) continue;
         Eigen::Quaternionf quaternion(static_cast<float>(quaternions[i][0]),
                                       static_cast<float>(quaternions[i][1]),
                                       static_cast<float>(quaternions[i][2]),
@@ -4440,11 +5699,12 @@ bool poseGraphSolutionSane(const std::vector<Mat4f>& original,
     return true;
 }
 
-bool optimizeSe3PoseGraph(std::vector<Mat4f>& poses, const std::vector<PoseGraphEdge>& edges) {
+bool optimizeSe3PoseGraph(std::vector<Mat4f>& poses, const std::vector<PoseGraphEdge>& edges,
+                          const std::vector<bool>& fixed = {}) {
     const std::vector<Mat4f> original = poses;
 #if defined(OFFLINE_HAVE_CERES)
     try {
-        optimizeSe3PoseGraphCeres(poses, edges);
+        optimizeSe3PoseGraphCeres(poses, edges, fixed);
     } catch (const std::exception& error) {
         // A malformed/ill-conditioned edge should not destroy an otherwise
         // usable reconstruction.  Keep the CPU Eigen solver as a deterministic
@@ -4453,7 +5713,7 @@ bool optimizeSe3PoseGraph(std::vector<Mat4f>& poses, const std::vector<PoseGraph
                   << "); falling back to Eigen SE3 GN\n";
         poses = original;
         try {
-            optimizeSe3PoseGraphEigen(poses, edges);
+            optimizeSe3PoseGraphEigen(poses, edges, fixed);
         } catch (const std::exception& fallbackError) {
             std::cerr << "Eigen pose graph failed (" << fallbackError.what()
                       << "); keeping front-end trajectory\n";
@@ -4463,7 +5723,7 @@ bool optimizeSe3PoseGraph(std::vector<Mat4f>& poses, const std::vector<PoseGraph
     }
 #else
     try {
-        optimizeSe3PoseGraphEigen(poses, edges);
+        optimizeSe3PoseGraphEigen(poses, edges, fixed);
     } catch (const std::exception& error) {
         std::cerr << "Eigen pose graph failed (" << error.what()
                   << "); keeping front-end trajectory\n";
@@ -4709,22 +5969,28 @@ std::pair<std::vector<Mat4f>, int> optimizePoseGraphBtc(
               << " rejected=" << rejected << '\n';
     if (validated == 0) return {result, 0};
 
-    if (!optimizeSe3PoseGraph(keyPoses, edges)) return {result, 0};
+    std::vector<bool> fixed;
+    for (int id : keyAcceptedIds) fixed.push_back(accepted[static_cast<std::size_t>(id)].stationaryLocked);
+    if (!optimizeSe3PoseGraph(keyPoses, edges, fixed)) return {result, 0};
     std::vector<Mat4f> corrections;
     corrections.reserve(keyPoses.size());
     for (std::size_t i = 0; i < keyPoses.size(); ++i) {
         corrections.push_back(keyPoses[i] *
                              accepted[static_cast<std::size_t>(keyAcceptedIds[i])].initialPose.inverse());
     }
+    int lastStatic = -1;
+    for (std::size_t i = 0; i < accepted.size(); ++i)
+        if (accepted[i].stationaryLocked) lastStatic = static_cast<int>(i);
     std::size_t right = 0;
     for (std::size_t i = 0; i < accepted.size(); ++i) {
+        if (accepted[i].stationaryLocked) { result[i] = accepted[i].initialPose; continue; }
         while (right < keyAcceptedIds.size() && keyAcceptedIds[right] < static_cast<int>(i)) ++right;
         Mat4f correction = corrections.front();
         if (right >= corrections.size()) correction = corrections.back();
         else if (right > 0) {
             const int left = static_cast<int>(right - 1);
             const int rightId = keyAcceptedIds[right];
-            const int leftId = keyAcceptedIds[static_cast<std::size_t>(left)];
+            const int leftId = std::max(lastStatic, keyAcceptedIds[static_cast<std::size_t>(left)]);
             const double alpha = (i - leftId) / static_cast<double>(std::max(1, rightId - leftId));
             correction = interpolatePose(corrections[static_cast<std::size_t>(left)], corrections[right], alpha);
         }
@@ -4833,20 +6099,26 @@ std::pair<std::vector<Mat4f>, int> optimizePoseGraph(const std::vector<AcceptedS
         }
     }
     if (loops == 0) return {result, 0};
-    if (!optimizeSe3PoseGraph(keyPoses, edges)) return {result, 0};
+    std::vector<bool> fixed;
+    for (int id : keyAcceptedIds) fixed.push_back(accepted[static_cast<std::size_t>(id)].stationaryLocked);
+    if (!optimizeSe3PoseGraph(keyPoses, edges, fixed)) return {result, 0};
     std::vector<Mat4f> corrections;
     corrections.reserve(keyPoses.size());
     for (std::size_t i = 0; i < keyPoses.size(); ++i) corrections.push_back(keyPoses[i] * accepted[static_cast<std::size_t>(keyAcceptedIds[i])].initialPose.inverse());
     const auto& acceptedStamps = accepted;
+    int lastStatic = -1;
+    for (std::size_t i = 0; i < accepted.size(); ++i)
+        if (accepted[i].stationaryLocked) lastStatic = static_cast<int>(i);
     std::size_t right = 0;
     for (std::size_t i = 0; i < accepted.size(); ++i) {
+        if (accepted[i].stationaryLocked) { result[i] = accepted[i].initialPose; continue; }
         while (right < keyAcceptedIds.size() && keyAcceptedIds[right] < static_cast<int>(i)) ++right;
         Mat4f correction = corrections.front();
         if (right >= corrections.size()) correction = corrections.back();
         else if (right > 0) {
             const int left = static_cast<int>(right - 1);
             const int rightId = keyAcceptedIds[right];
-            const int leftId = keyAcceptedIds[static_cast<std::size_t>(left)];
+            const int leftId = std::max(lastStatic, keyAcceptedIds[static_cast<std::size_t>(left)]);
             const double alpha = (i - leftId) / static_cast<double>(rightId - leftId);
             correction = interpolatePose(corrections[static_cast<std::size_t>(left)], corrections[right], alpha);
         }
@@ -4859,17 +6131,58 @@ Options parseOptions(int argc, char** argv) {
     if (argc < 2) throw std::runtime_error("usage: offline_reconstruct_cpp ROOT [options]");
     if (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h") {
         std::cout << "usage: offline_reconstruct_cpp ROOT --output OUT.ply [options]\n"
-                  << "  --icp-voxel M --map-voxel M --lidar-map-voxel M\n"
+                  << "  --icp-voxel M --map-voxel M --lidar-map-voxel M (output default 0.010 m)\n"
+                  << "  --lio-voxel M --lio-plane-threshold M2 (FAST-LIO map)\n"
+                  << "  --blind M --max-range M (LiDAR range limits)\n"
                   << "  --max-scans N --denoise-std S --isolation-radius M --isolation-min-neighbors N\n"
+                  << "  --no-multiview-support --min-frame-support N --support-radius M --support-min-neighbors N\n"
                   << "  --no-edge-plane-denoise --edge-plane-k N --edge-plane-residual M\n"
+                  << "  --no-surface-fusion --surface-radius M --surface-max-displacement M\n"
+                  << "  --surface-mode sheets|legacy (default sheets)\n"
+                  << "  --surface-multiscale (default) --surface-single-scale (previous sheets comparison)\n"
+                  << "  --surface-wide-support (default) --surface-nearest-support\n"
+                  << "  --surface-reconstruction-radius M --surface-reconstruction-max-displacement M\n"
+                  << "  --surface-reconstruction-strength S (0 < S <= 1; default 0.90)\n"
+                  << "  --surface-fine-guard (default precise local feature protection); --no-surface-fine-guard\n"
+                  << "  --surface-details (default small-scale curved surfaces); --no-surface-details\n"
+                  << "  --surface-layers (experimental opposing-view thin faces; default off)\n"
+                  << "  --surface-audit-dir NEW_DIR (export accepted VXF4 observations for comparison)\n"
+                  << "  --surface-strength S (0 < S <= 1; default 0.35)\n"
+                  << "  --adaptive-planar (default) --no-adaptive-planar\n"
+                  << "  --model-consensus (default) --no-model-consensus\n"
+                  << "  --local-multi-scan (experimental, off by default) --no-local-multi-scan\n"
+                  << "  --joint-window-scans N (5..250; experimental multi-scan window, default 15)\n"
+                  << "  --surface-cleanup --no-surface-cleanup (default)\n"
                   << "  --point-to-plane (default adaptive voxel-plane front end) --gicp --eskf-prediction\n"
                   << "  --max-imu-rotation-correction DEG --no-startup-static-lock\n"
                   << "  --keyframe-stride N --max-pose-graph-keyframes N --no-pose-graph\n"
                   << "  --final-refinement (default) --no-final-refinement\n"
                   << "  --btc-loop (default) --no-btc-loop --btc-max-candidates N --btc-min-separation N\n"
                   << "  --btc-similarity S --btc-icp-threshold S --btc-voxel M\n"
-                   << "  --lidar-color-gamma G --min-image-sharpness S --image-cache-size N\n"
-                   << "  --lidar-color-bands N\n"
+                   << "  --min-image-sharpness S --image-cache-size N\n"
+                   << "  --rgb-clock header|receive (default header) --image-time-offset S\n"
+                   << "  --camera-extrinsics YAML | --current-camera-extrinsics | --capture-camera-extrinsics (default)\n"
+                   << "  --external-imu-trajectory TUM (offline GLIM replay; world-from-IMU)\n"
+                   << "  --max-rgb-pairing S (default 0.075 s)\n"
+                   << "  --rgb-direct-color (default: original photo RGB, no camera/colour adjustment)\n"
+                   << "  --rgb-occlusion-check | --no-rgb-occlusion-check (default off)\n"
+                   << "  --rgb-ranked-color (optional legacy view-quality ranking)\n"
+                   << "  --rgb-photometric-refinement --rgb-geometric-refinement (optional; default off)\n"
+                   << "  --no-rgb-keyframes --rgb-keyframe-distance M --rgb-keyframe-angle DEG\n"
+                   << "  --rgb-keyframe-seconds S --rgb-average-color --no-rgb-surface-fusion\n"
+                   << "  --rgb-scan-candidates (diagnostic: limit RGB to initial per-scan projections)\n"
+                   << "  --export-rgb-keyframes (only photos supplying final RGB points; default no photo copies)\n"
+                   << "  --no-rgb-map-reprojection (diagnostic: use per-scan colour without accumulated visibility)\n"
+                   << "  --no-rgb-coverage-selection (diagnostic: keep only scan-paired photo candidates)\n"
+                   << "  --no-rgb-photometric-refinement (disable validated multi-view camera adjustment)\n"
+                   << "  --no-rgb-geometric-refinement (disable geometric polish after photometric adjustment)\n"
+                   << "  --no-rgb-exposure-correction (keep original photo brightness)\n"
+                   << "  --lidar-color-mode edges|height|range|reflectivity (default reflectivity)\n"
+                   << "  --intensity-palette bgyr|gray (default bgyr)\n"
+                   << "  --intensity-auto (default: global P02-P98 display range)\n"
+                   << "  --intensity-fixed --intensity-min LOW --intensity-max HIGH (manual display range)\n"
+                   << "  --spatial-bundle (experimental global spatial BA) --lidar-only\n"
+                   << "  --lidar-color-near M --lidar-color-far M (default 0..12 m)\n"
                    << "  --export-normals --normal-radius M\n"
                    << "  --preview-dir DIR --preview-interval N --preview-voxel M --no-preview\n"
                   << "  --resume-fusion (recover existing .offline_fusion_cpp chunks)\n";
@@ -4883,10 +6196,60 @@ Options parseOptions(int argc, char** argv) {
             if (i + 1 >= argc) throw std::runtime_error("missing value after " + arg);
             return argv[++i];
         };
+        // Keep the experimental surface controls outside the large legacy
+        // else-if chain (MSVC has a limit on nested control statements).
+        if (arg == "--surface-mode") {
+            const auto mode=next();
+            if(mode!="legacy" && mode!="sheets")throw std::runtime_error("surface mode must be legacy or sheets");
+            options.surface.reconstructSurface=mode=="sheets";continue;
+        }
+        if (arg == "--surface-reconstruction-radius") {options.surface.reconstructionRadius=std::stod(next());continue;}
+        if (arg == "--surface-wide-support") {options.surface.reconstructionWideSupport=true;continue;}
+        if (arg == "--surface-multiscale") {options.surface.reconstructionMultiscale=true;options.surface.reconstructionWideSupport=true;continue;}
+        if (arg == "--surface-single-scale") {options.surface.reconstructionMultiscale=false;continue;}
+        if (arg == "--surface-nearest-support") {options.surface.reconstructionWideSupport=false;continue;}
+        if (arg == "--surface-fine-guard") {options.surface.reconstructionFineGuard=true;continue;}
+        if (arg == "--no-surface-fine-guard") {options.surface.reconstructionFineGuard=false;continue;}
+        if (arg == "--surface-details") {options.surface.reconstructionDetails=true;continue;}
+        if (arg == "--no-surface-details") {options.surface.reconstructionDetails=false;continue;}
+        if (arg == "--surface-layers") {options.surface.reconstructionLayers=true;continue;}
+        if (arg == "--no-surface-layers") {options.surface.reconstructionLayers=false;continue;}
+        if (arg == "--surface-audit-dir") {options.surfaceAuditDir=fs::absolute(next());continue;}
+        if (arg == "--surface-reconstruction-max-displacement") {options.surface.reconstructionMaxDisplacement=std::stod(next());continue;}
+        if (arg == "--surface-reconstruction-strength") {options.surface.reconstructionStrength=std::stod(next());continue;}
+        if (arg == "--intensity-auto") {options.intensityAuto=true;continue;}
+        if (arg == "--intensity-fixed") {options.intensityAuto=false;continue;}
         if (arg == "--output") options.output = fs::path(next());
+        else if (arg == "--camera-extrinsics") options.cameraExtrinsics = fs::absolute(next());
+        else if (arg == "--current-camera-extrinsics") options.currentCameraExtrinsics = true;
+        else if (arg == "--external-imu-trajectory") options.externalImuTrajectory = fs::absolute(next());
+        else if (arg == "--capture-camera-extrinsics") options.captureCameraExtrinsics = true;
         else if (arg == "--icp-voxel") options.icpVoxel = std::stof(next());
         else if (arg == "--map-voxel") options.mapVoxel = std::stof(next());
         else if (arg == "--lidar-map-voxel") options.lidarMapVoxel = std::stof(next());
+        else if (arg == "--surface-fusion") options.surfaceFusion = true;
+        else if (arg == "--no-surface-fusion") options.surfaceFusion = false;
+        else if (arg == "--surface-radius") options.surface.radius = std::stod(next());
+        else if (arg == "--surface-strength") options.surface.strength = std::stod(next());
+        else if (arg == "--no-adaptive-planar") options.surface.adaptivePlanar = false;
+        else if (arg == "--adaptive-planar") options.surface.adaptivePlanar = true;
+        else if (arg == "--no-model-consensus") options.surface.modelConsensus = false;
+        else if (arg == "--model-consensus") options.surface.modelConsensus = true;
+        else if (arg == "--surface-max-displacement") options.surface.maxDisplacement = std::stod(next());
+        else if (arg == "--surface-cleanup") options.surface.cleanup = true;
+        else if (arg == "--no-surface-cleanup") options.surface.cleanup = false;
+        else if (arg == "--lio-voxel") options.lioVoxelOverride = std::stod(next());
+        else if (arg == "--lio-plane-threshold") options.lioPlaneThresholdOverride = std::stod(next());
+        else if (arg == "--blind") options.blind = std::stod(next());
+        else if (arg == "--max-range") options.maxRange = std::stod(next());
+        else if (arg == "--lidar-color-mode") options.lidarColorMode = next();
+        else if (arg == "--intensity-palette") {
+            const auto palette=next();
+            if (palette!="bgyr" && palette!="gray") throw std::runtime_error("intensity palette must be bgyr or gray");
+            options.intensityGray=palette=="gray";
+        }
+        else if (arg == "--intensity-min") {options.intensityLow = std::stod(next());options.intensityAuto=false;}
+        else if (arg == "--intensity-max") {options.intensityHigh = std::stod(next());options.intensityAuto=false;}
         else if (arg == "--lidar-color-near") options.lidarColorNear = std::stod(next());
         else if (arg == "--lidar-color-far") options.lidarColorFar = std::stod(next());
         else if (arg == "--lidar-color-gamma") options.lidarColorGamma = std::stod(next());
@@ -4895,10 +6258,39 @@ Options parseOptions(int argc, char** argv) {
         else if (arg == "--normal-radius") options.normalRadius = std::stof(next());
         else if (arg == "--min-image-sharpness") options.minImageSharpness = std::stod(next());
         else if (arg == "--image-cache-size") options.imageCacheSize = static_cast<std::size_t>(std::stoull(next()));
+        else if (arg == "--rgb-clock") options.rgbClock = lower(next());
+        else if (arg == "--image-time-offset") options.imageTimeOffsetOverride = std::stod(next());
+        else if (arg == "--max-rgb-pairing") options.maxRgbPairingSec = std::stod(next());
+        else if (arg == "--no-rgb-keyframes") options.rgbKeyframes = false;
+        else if (arg == "--rgb-keyframes") options.rgbKeyframes = true;
+        else if (arg == "--rgb-direct-color") options.rgbDirectColor = true;
+        else if (arg == "--rgb-ranked-color") options.rgbDirectColor = false;
+        else if (arg == "--rgb-occlusion-check") options.rgbOcclusionCheck = true;
+        else if (arg == "--no-rgb-occlusion-check") options.rgbOcclusionCheck = false;
+        else if (arg == "--rgb-keyframe-distance") options.rgbKeyframeTranslation = std::stod(next());
+        else if (arg == "--rgb-keyframe-angle") options.rgbKeyframeRotationDeg = std::stod(next());
+        else if (arg == "--rgb-keyframe-seconds") options.rgbKeyframeSeconds = std::stod(next());
+        else if (arg == "--rgb-average-color") options.rgbBestColor = false;
+        else if (arg == "--no-rgb-surface-fusion") options.rgbSurfaceFusion = false;
+        else if (arg == "--rgb-scan-candidates") options.rgbFromLidarGeometry = false;
+        else if (arg == "--export-rgb-keyframes") options.exportRgbKeyframes = true;
+        else if (arg == "--no-rgb-map-reprojection") options.rgbMapReprojection = false;
+        else if (arg == "--no-rgb-coverage-selection") options.rgbCoverageSelection = false;
+        else if (arg == "--no-rgb-photometric-refinement") options.rgbPhotometricRefinement = false;
+        else if (arg == "--rgb-photometric-refinement") {options.rgbDirectColor=false;options.rgbPhotometricRefinement=true;}
+        else if (arg == "--no-rgb-geometric-refinement") options.rgbGeometricRefinement = false;
+        else if (arg == "--rgb-geometric-refinement") {options.rgbDirectColor=false;options.rgbGeometricRefinement=true;}
+        else if (arg == "--no-rgb-exposure-correction") options.rgbExposureCorrection = false;
+        else if (arg == "--rgb-exposure-correction") options.rgbExposureCorrection = true;
         else if (arg == "--min-icp-fitness") options.minIcpFitness = std::stod(next());
         else if (arg == "--max-icp-rmse") options.maxIcpRmse = std::stod(next());
         else if (arg == "--max-scans") options.maxScans = std::stoi(next());
-        else if (arg == "--denoise-std") options.denoiseStd = std::stod(next());
+        else if (arg == "--denoise-std") options.denoiseStd = options.lidarDenoiseStd = std::stod(next());
+        else if (arg == "--multiview-support") options.multiViewSupportFilter = true;
+        else if (arg == "--no-multiview-support") options.multiViewSupportFilter = false;
+        else if (arg == "--min-frame-support") options.lidarMinFrameSupport = static_cast<std::uint64_t>(std::stoull(next()));
+        else if (arg == "--support-radius") options.supportRadius = std::stod(next());
+        else if (arg == "--support-min-neighbors") options.supportMinNeighbors = std::stoi(next());
         else if (arg == "--no-edge-plane-denoise") options.edgePlaneDenoise = false;
         else if (arg == "--edge-plane-k") options.edgePlaneK = std::stoi(next());
         else if (arg == "--edge-plane-residual") options.edgePlaneResidual = std::stod(next());
@@ -4906,9 +6298,9 @@ Options parseOptions(int argc, char** argv) {
         else if (arg == "--max-denoise-points") options.maxDenoisePoints = static_cast<std::size_t>(std::stoull(next()));
         else if (arg == "--denoise-tile-size") options.denoiseTileSize = std::stod(next());
         else if (arg == "--denoise-halo") options.denoiseHalo = std::stod(next());
-        else if (arg == "--denoise-mean-k") options.denoiseMeanK = std::stoi(next());
-        else if (arg == "--isolation-radius") options.isolationRadius = std::stod(next());
-        else if (arg == "--isolation-min-neighbors") options.isolationMinNeighbors = std::stoi(next());
+        else if (arg == "--denoise-mean-k") options.denoiseMeanK = options.lidarDenoiseMeanK = std::stoi(next());
+        else if (arg == "--isolation-radius") options.isolationRadius = options.lidarIsolationRadius = std::stod(next());
+        else if (arg == "--isolation-min-neighbors") options.isolationMinNeighbors = options.lidarIsolationMinNeighbors = std::stoi(next());
         else if (arg == "--max-isolation-points") options.maxIsolationPoints = static_cast<std::size_t>(std::stoull(next()));
         else if (arg == "--local-map-frames") options.localMapFrames = static_cast<std::size_t>(std::stoull(next()));
         else if (arg == "--fusion-cache-points") options.fusionCachePoints = static_cast<std::size_t>(std::stoull(next()));
@@ -4947,16 +6339,42 @@ Options parseOptions(int argc, char** argv) {
         else if (arg == "--resume-fusion") options.resumeFusion = true;
         else if (arg == "--no-pose-graph") options.poseGraph = false;
         else if (arg == "--pose-graph") options.poseGraph = true;
+        else if (arg == "--local-multi-scan") options.localMultiScan = true;
+        else if (arg == "--spatial-bundle") options.spatialBundle = true;
+        else if (arg == "--lidar-only") options.lidarOnly = true;
+        else if (arg == "--no-local-multi-scan") options.localMultiScan = false;
+        else if (arg == "--joint-window-scans") options.jointWindowScans = std::stoi(next());
         else if (arg == "--final-refinement") options.finalPoseRefinement = true;
         else if (arg == "--no-final-refinement") options.finalPoseRefinement = false;
         else if (arg == "--help" || arg == "-h") {
             std::cout << "usage: offline_reconstruct_cpp ROOT --output OUT.ply [options]\n"
-                      << "  --icp-voxel M --map-voxel M --lidar-map-voxel M\n"
+                      << "  --icp-voxel M --map-voxel M --lidar-map-voxel M (output default 0.010 m)\n"
                       << "  --max-scans N --denoise-std S --isolation-radius M --isolation-min-neighbors N\n"
+                      << "  --no-multiview-support --min-frame-support N --support-radius M --support-min-neighbors N\n"
                       << "  --no-edge-plane-denoise --edge-plane-k N --edge-plane-residual M --edge-planarity-ratio R\n"
+                      << "  --surface-fusion (default) --no-surface-fusion --surface-radius M --surface-max-displacement M\n"
+                      << "  --surface-mode sheets|legacy (default sheets)\n"
+                      << "  --surface-multiscale (default) --surface-single-scale\n"
+                      << "  --surface-wide-support (default) --surface-nearest-support\n"
+                      << "  --surface-reconstruction-radius M --surface-reconstruction-max-displacement M\n"
+                      << "  --surface-reconstruction-strength S (default 0.90)\n"
+                      << "  --surface-fine-guard (default precise local feature protection); --no-surface-fine-guard\n"
+                  << "  --surface-details (default small-scale curved surfaces); --no-surface-details\n"
+                  << "  --surface-layers (experimental opposing-view thin faces; default off)\n"
+                  << "  --surface-audit-dir NEW_DIR (export accepted VXF4 observations for comparison)\n"
+                      << "  --lidar-color-mode edges|height|range|reflectivity (default reflectivity)\n"
+                      << "  --intensity-palette bgyr|gray (default bgyr)\n"
+                      << "  --intensity-auto (default global P02-P98); --intensity-fixed (manual bounds)\n"
+                      << "  --intensity-min LOW --intensity-max HIGH (disable automatic bounds)\n"
+                      << "  --surface-strength S (0 < S <= 1; default 0.35)\n"
+                      << "  --adaptive-planar (default) --no-adaptive-planar\n"
+                      << "  --model-consensus (default) --no-model-consensus\n"
+                      << "  --local-multi-scan (experimental, off by default) --no-local-multi-scan\n"
+                      << "  --joint-window-scans N (5..250; experimental multi-scan window, default 15)\n"
+                      << "  --surface-cleanup --no-surface-cleanup (default)\n"
                       << "  --max-denoise-points N --denoise-tile-size M --denoise-halo M --denoise-mean-k N\n"
                       << "  --max-isolation-points N --local-map-frames N\n"
-                      << "  --lidar-color-near M --lidar-color-far M --no-pose-graph\n"
+                      << "  --no-pose-graph\n"
                       << "  --frontend fast-lio|legacy (default fast-lio)\n"
                       << "  --point-to-plane --gicp --eskf-prediction (legacy front end only)\n"
                       << "  --max-imu-rotation-correction DEG --no-startup-static-lock\n"
@@ -4964,23 +6382,31 @@ Options parseOptions(int argc, char** argv) {
                       << "  --final-refinement (default) --no-final-refinement\n"
                       << "  --btc-loop (default) --no-btc-loop --btc-max-candidates N --btc-min-separation N\n"
                       << "  --btc-similarity S --btc-icp-threshold S --btc-voxel M\n"
-                      << "  --lidar-color-gamma G --min-image-sharpness S --image-cache-size N\n"
-                      << "  --lidar-color-bands N\n"
+                      << "  --min-image-sharpness S --image-cache-size N\n"
+                      << "  --lidar-color-mode edges|height|range|reflectivity (default reflectivity)\n"
+                      << "  --lidar-color-near M --lidar-color-far M (default 0..12 m)\n"
                       << "  --export-normals --normal-radius M\n"
                       << "  --preview-dir DIR --preview-interval N --preview-voxel M\n"
                       << "  --preview-max-points N --no-preview\n";
+            std::cout << "  --lio-voxel M --lio-plane-threshold M2 (FAST-LIO map)\n";
+            std::cout << "  --blind M --max-range M (LiDAR range limits)\n";
             std::cout << "  --resume-fusion (recover existing .offline_fusion_cpp chunks)\n";
             std::exit(0);
         } else throw std::runtime_error("unknown option " + arg);
     }
     if (options.output.empty()) options.output = options.root / "reconstruction" / "rgb_registered.ply";
+    if (!options.surfaceAuditDir.empty() && fs::exists(options.surfaceAuditDir))
+        throw std::runtime_error("surface audit directory exists; choose a new directory");
     if (!options.output.is_absolute()) options.output = fs::absolute(options.output);
+    if (options.jointWindowScans < 5 || options.jointWindowScans > 250)
+        throw std::runtime_error("--joint-window-scans must be in [5,250]");
     if (options.previewDir.empty()) options.previewDir = options.output.parent_path() / "live_preview";
     if (!options.previewDir.is_absolute()) options.previewDir = fs::absolute(options.previewDir);
     if (options.previewInterval <= 0 || options.previewVoxel <= 0.0f || options.previewMaxPoints == 0) {
         throw std::runtime_error("preview interval, voxel and max points must be positive");
     }
-    if (options.denoiseTileSize <= 0.0 || options.denoiseHalo < 0.0 || options.denoiseMeanK < 2) {
+    if (options.denoiseTileSize <= 0.0 || options.denoiseHalo < 0.0 ||
+        options.denoiseMeanK < 2 || options.lidarDenoiseMeanK < 2) {
         throw std::runtime_error("denoise tile, halo and mean-k parameters are invalid");
     }
     if (options.edgePlaneK < 6 || options.edgePlaneResidual <= 0.0 ||
@@ -4988,12 +6414,45 @@ Options parseOptions(int argc, char** argv) {
         !std::isfinite(options.edgePlanarityRatio) || options.edgePlanarityRatio >= 1.0) {
         throw std::runtime_error("edge-plane denoise parameters are invalid");
     }
-    if (options.icpVoxel <= 0 || options.mapVoxel <= 0 || options.lidarMapVoxel <= 0) throw std::runtime_error("voxel sizes must be positive");
+    if (!std::isfinite(options.surface.radius) || options.surface.radius < 0.06 ||
+        options.surface.radius > 0.30 || !std::isfinite(options.surface.maxDisplacement) ||
+        options.surface.maxDisplacement <= 0.0 ||
+        options.surface.maxDisplacement > options.surface.rejectionDistance) {
+        throw std::runtime_error("surface radius must be in [0.06, 0.30] m and max displacement in (0, 0.045] m");
+    }
+    if (!std::isfinite(options.icpVoxel) || !std::isfinite(options.mapVoxel) || !std::isfinite(options.lidarMapVoxel) ||
+        options.icpVoxel <= 0 || options.mapVoxel <= 0 || options.lidarMapVoxel <= 0) throw std::runtime_error("voxel sizes must be finite and positive");
+    if (!std::isfinite(options.surface.strength) || options.surface.strength <= 0.0 || options.surface.strength > 1.0)
+        throw std::runtime_error("--surface-strength must be in (0, 1]");
+    if(!std::isfinite(options.surface.reconstructionRadius) || options.surface.reconstructionRadius<.12 ||
+       options.surface.reconstructionRadius>.5 || !std::isfinite(options.surface.reconstructionMaxDisplacement) ||
+       options.surface.reconstructionMaxDisplacement<=0 || options.surface.reconstructionMaxDisplacement>options.surface.rejectionDistance ||
+       !std::isfinite(options.surface.reconstructionStrength) || options.surface.reconstructionStrength<=0 || options.surface.reconstructionStrength>1)
+        throw std::runtime_error("invalid sheet reconstruction radius, displacement or strength");
+    if (!std::isfinite(options.blind) || options.blind < 0.1 ||
+        !std::isfinite(options.maxRange) || options.maxRange <= options.blind) {
+        throw std::runtime_error("LiDAR range limits are invalid");
+    }
+    if (!std::isfinite(options.lioVoxelOverride) ||
+        (options.lioVoxelOverride != 0.0 &&
+         (options.lioVoxelOverride <= 0.05 || options.lioVoxelOverride > 5.0)) ||
+        !std::isfinite(options.lioPlaneThresholdOverride) ||
+        options.lioPlaneThresholdOverride < 0.0) {
+        throw std::runtime_error("FAST-LIO map overrides are invalid");
+    }
     if (options.maxImuRotationCorrectionDeg <= 0.0 || options.maxImuRotationCorrectionDeg > 45.0) {
         throw std::runtime_error("--max-imu-rotation-correction must be in (0, 45]");
     }
     if (options.lidarColorNear < 0 || options.lidarColorFar <= options.lidarColorNear) {
         throw std::runtime_error("lidar colour range requires 0 <= --lidar-color-near < --lidar-color-far");
+    }
+    if (!std::isfinite(options.intensityLow) || !std::isfinite(options.intensityHigh) ||
+        options.intensityLow < 0 || options.intensityHigh > 255 || options.intensityLow >= options.intensityHigh)
+        throw std::runtime_error("intensity range requires 0 <= min < max <= 255");
+    if (options.lidarColorMode != "height" && options.lidarColorMode != "range" &&
+        options.lidarColorMode != "reflectivity" && options.lidarColorMode != "segments" &&
+        options.lidarColorMode != "edges") {
+        throw std::runtime_error("--lidar-color-mode must be edges, segments, height, range or reflectivity");
     }
     if (!std::isfinite(options.lidarColorGamma) || options.lidarColorGamma <= 0.0 ||
         options.lidarColorGamma > 2.0) {
@@ -5009,8 +6468,13 @@ Options parseOptions(int argc, char** argv) {
         options.imageCacheSize == 0) {
         throw std::runtime_error("image sharpness threshold and cache size must be non-negative/positive");
     }
-    if (options.isolationRadius < 0 || options.isolationMinNeighbors < 0) {
+    if (options.isolationRadius < 0 || options.isolationMinNeighbors < 0 ||
+        options.lidarIsolationRadius < 0 || options.lidarIsolationMinNeighbors < 0) {
         throw std::runtime_error("isolation filter radius and neighbour count must be non-negative");
+    }
+    if (options.supportMinNeighbors < 1 ||
+        !std::isfinite(options.supportRadius) || options.supportRadius <= 0.0) {
+        throw std::runtime_error("multi-view support parameters are invalid");
     }
     if (options.localMapFrames == 0) {
         throw std::runtime_error("--local-map-frames must be positive");
@@ -5027,8 +6491,81 @@ Options parseOptions(int argc, char** argv) {
     if (options.frontend != "fast-lio" && options.frontend != "legacy") {
         throw std::runtime_error("--frontend must be fast-lio or legacy");
     }
+    if ((options.rgbClock != "header" && options.rgbClock != "receive") ||
+        !std::isfinite(options.maxRgbPairingSec) || options.maxRgbPairingSec <= 0.0 ||
+        options.maxRgbPairingSec > 0.30 ||
+        (!std::isnan(options.imageTimeOffsetOverride) &&
+         (!std::isfinite(options.imageTimeOffsetOverride) || std::abs(options.imageTimeOffsetOverride) > 2.0))) {
+        throw std::runtime_error("invalid RGB clock, pairing limit or image offset");
+    }
+    if (options.exportRgbKeyframes && !options.rgbBestColor) {
+        throw std::runtime_error("--export-rgb-keyframes requires best-colour fusion; omit --rgb-average-color");
+    }
+    if (options.exportRgbKeyframes && options.resumeFusion) {
+        throw std::runtime_error("photo export requires reconstruction from raw data; do not combine with --resume-fusion");
+    }
+    if (!std::isfinite(options.rgbKeyframeTranslation) || options.rgbKeyframeTranslation <= 0 ||
+        !std::isfinite(options.rgbKeyframeRotationDeg) || options.rgbKeyframeRotationDeg <= 0 ||
+        !std::isfinite(options.rgbKeyframeSeconds) || options.rgbKeyframeSeconds <= 0 ||
+        options.rgbKeyframeSeconds > 5) {
+        throw std::runtime_error("invalid RGB keyframe distance, angle or time limit");
+    }
     return options;
 }
+
+class ExternalImuTrajectory {
+public:
+    explicit ExternalImuTrajectory(const fs::path& path) {
+        std::ifstream input(path);
+        if (!input) throw std::runtime_error("cannot read external IMU trajectory");
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream row(line);
+            double t, x, y, z, qx, qy, qz, qw;
+            if (!(row >> t >> x >> y >> z >> qx >> qy >> qz >> qw)) {
+                throw std::runtime_error("malformed external trajectory row");
+            }
+            Eigen::Quaterniond q(qw, qx, qy, qz);
+            if (!std::isfinite(t) || !Vec3d(x,y,z).allFinite() || !q.coeffs().allFinite() ||
+                std::abs(q.norm() - 1.0) > 1e-3) throw std::runtime_error("invalid trajectory pose");
+            const std::int64_t stamp = static_cast<std::int64_t>(std::llround(t * 1e9));
+            if (!knots_.empty() && stamp <= knots_.back().stamp_ns) {
+                throw std::runtime_error("external trajectory timestamps are not increasing");
+            }
+            if (!knots_.empty() && stamp - knots_.back().stamp_ns > 250000000LL) {
+                throw std::runtime_error("external trajectory has a gap over 250 ms");
+            }
+            knots_.push_back({stamp, q.normalized().toRotationMatrix(), Vec3d(x,y,z)});
+        }
+        if (knots_.size() < 2) throw std::runtime_error("external trajectory has fewer than two poses");
+    }
+    offline_lio::MotionKnot at(std::int64_t stamp) const {
+        if (stamp < knots_.front().stamp_ns || stamp > knots_.back().stamp_ns) {
+            throw std::runtime_error("scan outside external trajectory coverage");
+        }
+        const auto right = std::lower_bound(knots_.begin(), knots_.end(), stamp,
+            [](const auto& knot, std::int64_t t) { return knot.stamp_ns < t; });
+        if (right == knots_.begin() || right->stamp_ns == stamp) return *right;
+        const auto& left = *(right - 1);
+        if (right->stamp_ns - left.stamp_ns > 250000000LL) {
+            throw std::runtime_error("external trajectory has a gap over 250 ms");
+        }
+        const double a = double(stamp - left.stamp_ns) / double(right->stamp_ns - left.stamp_ns);
+        return {stamp, Eigen::Quaterniond(left.world_from_imu_rotation)
+            .slerp(a, Eigen::Quaterniond(right->world_from_imu_rotation)).toRotationMatrix(),
+            (1-a)*left.world_from_imu_translation+a*right->world_from_imu_translation};
+    }
+    std::vector<offline_lio::MotionKnot> slice(std::int64_t begin, std::int64_t end) const {
+        std::vector<offline_lio::MotionKnot> result{at(begin)};
+        for (auto it=std::upper_bound(knots_.begin(),knots_.end(),begin,
+            [](std::int64_t t,const auto& k){return t<k.stamp_ns;});
+            it!=knots_.end() && it->stamp_ns<end;++it) result.push_back(*it);
+        result.push_back(at(end)); return result;
+    }
+private:
+    std::vector<offline_lio::MotionKnot> knots_;
+};
 
 double median(std::vector<double> values) {
     if (values.empty()) return 0.0;
@@ -5046,10 +6583,20 @@ int main(int argc, char** argv) {
     bool preserveScratchOnError = false;
     try {
         QCoreApplication qtApp(argc, argv);
-        // The CMake file copies qjpeg.dll beside the executable.  This also
-        // permits running directly from the supplied cpp_env installation.
-        QCoreApplication::addLibraryPath(QStringLiteral("imageformats"));
-        const Options options = parseOptions(argc, argv);
+        std::cout << std::unitbuf;
+        // Qt expects a library root containing imageformats/qjpeg.dll.
+        QCoreApplication::addLibraryPath(QCoreApplication::applicationDirPath());
+        Options options = parseOptions(argc, argv);
+        if (int(options.captureCameraExtrinsics) + int(options.currentCameraExtrinsics) +
+            int(!options.cameraExtrinsics.empty()) > 1) {
+            throw std::runtime_error("choose one camera extrinsics source");
+        }
+        if (options.currentCameraExtrinsics) {
+            const fs::path current = fs::path(QCoreApplication::applicationDirPath().toStdString()) /
+                "calibration/current/mid360.yaml";
+            if (!fs::is_regular_file(current)) throw std::runtime_error("current camera extrinsics are missing");
+            options.cameraExtrinsics = current;
+        }
         activePreview = options.preview;
         activePreviewDir = options.previewDir;
         if (options.preview) {
@@ -5062,6 +6609,11 @@ int main(int argc, char** argv) {
             fs::remove(options.previewDir / "preview_error.json", previewCleanupError);
         }
         fs::create_directories(options.output.parent_path());
+        if (options.exportRgbKeyframes &&
+            (fs::exists(options.output.parent_path() / "rgb_keyframes") ||
+             fs::exists(options.output.parent_path() / "rgb_keyframes.pending"))) {
+            throw std::runtime_error("RGB photo export already exists; choose a new output directory");
+        }
         const fs::path scratch = options.output.parent_path() / ".offline_fusion_cpp";
         activeScratch = scratch;
 
@@ -5072,6 +6624,7 @@ int main(int argc, char** argv) {
         // chunks from an unrelated previous output directory cannot leak into
         // a new map.
         if (options.resumeFusion) {
+            if(options.rgbMapReprojection) std::cout << "recovery: no saved camera trajectory; using existing chunk colours without final-map reprojection" << std::endl;
             preserveScratchOnError = true;
             if (!fs::is_directory(scratch)) {
                 throw std::runtime_error("--resume-fusion requested but fusion scratch directory is missing: " + scratch.string());
@@ -5082,7 +6635,9 @@ int main(int argc, char** argv) {
                     if (!entry.is_regular_file() || entry.path().extension() != ".vxf") continue;
                     const auto filename = entry.path().filename().string();
                     if (filename.rfind("lidar_filtered_", 0) == 0 ||
-                        filename.rfind("rgb_filtered_", 0) == 0) {
+                        filename.rfind("rgb_filtered_", 0) == 0 ||
+                        filename.rfind("lidar_denoised_", 0) == 0 ||
+                        filename.rfind("RGB_denoised_", 0) == 0) {
                         fs::remove(entry.path(), ec);
                         ec.clear();
                     }
@@ -5092,7 +6647,7 @@ int main(int argc, char** argv) {
             DiskVoxelFusion lidarFusion(scratch, "lidar_depth", options.lidarMapVoxel,
                                         options.fusionCachePoints, options.fusionMergeFanIn);
             DiskVoxelFusion rgbFusion(scratch, "rgb", options.mapVoxel,
-                                      options.fusionCachePoints, options.fusionMergeFanIn);
+                                      options.fusionCachePoints, options.fusionMergeFanIn, options.rgbBestColor);
             const std::size_t lidarChunks = lidarFusion.restoreExisting();
             const std::size_t rgbChunks = rgbFusion.restoreExisting();
             if (lidarChunks == 0) {
@@ -5101,19 +6656,20 @@ int main(int argc, char** argv) {
             std::cout << "resuming fusion from " << lidarChunks << " LiDAR chunks"
                       << (rgbChunks ? (" and " + std::to_string(rgbChunks) + " RGB chunks") : "") << '\n';
             const fs::path lidarOutput = options.output.parent_path() / "lidar_registered.ply";
-            const fs::path meshOutput = options.output.parent_path() / "mesh_ready.ply";
             const auto lidarStats = finalizeProductStreaming(lidarFusion, "lidar", lidarOutput,
-                                                             scratch, options, false,
-                                                             meshOutput, options.meshVoxel);
+                                                             scratch, options, false);
             StreamingProductStats rgbStats;
             if (rgbChunks > 0) {
                 rgbStats = finalizeProductStreaming(rgbFusion, "RGB", options.output,
                                                      scratch, options, false);
             }
+            writePointRetentionSvg(options.output.parent_path() / "point_retention.svg",
+                                   lidarStats, rgbStats);
+            writeFusionStats(options.output.parent_path() / "fusion_stats.json", lidarStats, rgbStats, options);
             std::error_code staleGeometryError;
             fs::remove(options.output.parent_path() / "geometry_registered.ply", staleGeometryError);
-            std::cout << "resumed fusion completed: lidar points=" << lidarStats.afterDenoise;
-            if (rgbChunks > 0) std::cout << ", rgb points=" << rgbStats.afterDenoise;
+            std::cout << "resumed fusion completed: lidar points=" << lidarStats.afterSurface;
+            if (rgbChunks > 0) std::cout << ", rgb points=" << rgbStats.afterSurface;
             std::cout << '\n';
             lidarFusion.cleanup();
             rgbFusion.cleanup();
@@ -5125,9 +6681,42 @@ int main(int argc, char** argv) {
 
         // Load the calibration snapshot before indexing RGB so the pairing
         // uses precisely the same image time correction as online FAST-LIVO2.
-        Calibration calibration = loadCalibration(options.root);
+        Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics);
+        {
+            const fs::path provenance = options.output.parent_path() / "calibration_used";
+            fs::create_directories(provenance);
+            fs::copy_file(options.root / "mid360.yaml", provenance / "capture_mid360.yaml",
+                          fs::copy_options::overwrite_existing);
+            if (fs::is_regular_file(options.root / "camera_pinhole.yaml")) {
+                fs::copy_file(options.root / "camera_pinhole.yaml", provenance / "camera_pinhole.yaml",
+                              fs::copy_options::overwrite_existing);
+            }
+            const fs::path active = options.cameraExtrinsics.empty()
+                ? options.root / "mid360.yaml" : options.cameraExtrinsics;
+            fs::copy_file(active, provenance / "camera_extrinsics.yaml", fs::copy_options::overwrite_existing);
+            if (!options.cameraExtrinsics.empty() && fs::is_regular_file(active.parent_path() / "manifest.json")) {
+                fs::copy_file(active.parent_path() / "manifest.json", provenance / "source_manifest.json",
+                              fs::copy_options::overwrite_existing);
+            }
+            std::cout << "camera extrinsics: " << active << " (p_camera = Rcl * p_lidar + Pcl)\n";
+            AtomicTextFile record(provenance / "selection.json");
+            record.stream() << "{\n  \"camera_extrinsics_source\": \"" << jsonEscaped(active.string())
+                << "\",\n  \"capture\": \"" << jsonEscaped(options.root.string())
+                << "\",\n  \"scope\": \"Rcl/Pcl only; capture intrinsics, IMU extrinsics and timing retained\"\n}\n";
+            record.commit();
+        }
+        if (!std::isnan(options.imageTimeOffsetOverride)) {
+            calibration.imageTimeOffsetSec = options.imageTimeOffsetOverride;
+        }
+        if (options.lioVoxelOverride > 0.0) calibration.lioVoxelSize = options.lioVoxelOverride;
+        if (options.lioPlaneThresholdOverride > 0.0) {
+            calibration.lioPlaneThreshold = options.lioPlaneThresholdOverride;
+        }
         LongDataset dataset(options.root, calibration.imageTimeOffsetSec,
-                            calibration.imuTimeOffsetSec);
+                            calibration.imuTimeOffsetSec, options.rgbClock);
+        if (!dataset.rgb().empty() && !QImageReader::supportedImageFormats().contains("jpeg")) {
+            throw std::runtime_error("JPEG decoder unavailable: check imageformats/qjpeg.dll and libjpeg.dll beside the executable");
+        }
         std::vector<ScanMeta> scans = dataset.scans();
         if (options.maxScans > 0 && scans.size() > static_cast<std::size_t>(options.maxScans)) scans.resize(static_cast<std::size_t>(options.maxScans));
         const int effectiveKeyframeStride = static_cast<int>(std::max<std::size_t>(
@@ -5194,6 +6783,11 @@ int main(int argc, char** argv) {
         // not contain that sidecar, so run the same conservative estimator on
         // their first ten seconds. It only becomes valid when the complete
         // window passes the duration, gyro-noise and acceleration gates.
+        if (calibration.imuInitialization.valid && calibration.imuInitialization.startStampNs > 0 &&
+            calibration.imuInitialization.endStampNs > calibration.imuInitialization.startStampNs) {
+            calibration.imuInitialization.startStampNs += dataset.imuClockOffsetNs();
+            calibration.imuInitialization.endStampNs += dataset.imuClockOffsetNs();
+        }
         if (!options.gyroBiasOverride && !calibration.imuInitialization.valid) {
             const auto estimated = estimateStaticInitialization(dataset.imu());
             if (estimated.valid) {
@@ -5222,9 +6816,22 @@ int main(int argc, char** argv) {
         }
         std::cout << "frames=" << dataset.scans().size() << " unique_scans=" << scans.size() << '\n';
         std::cout << "RGB image time offset: " << calibration.imageTimeOffsetSec << " s\n";
-        const bool useFastLio = options.frontend == "fast-lio";
+        std::cout << "RGB clock: " << options.rgbClock << ", max pairing: "
+                  << options.maxRgbPairingSec << " s; scan-end -> image-time motion compensation\n";
+        const bool externalTrajectory = !options.externalImuTrajectory.empty();
+        std::unique_ptr<ExternalImuTrajectory> importedMotion;
+        if (externalTrajectory) {
+            importedMotion = std::make_unique<ExternalImuTrajectory>(options.externalImuTrajectory);
+            options.poseGraph = false;
+            options.finalPoseRefinement = false;
+            options.startupStaticLock = false;
+            fs::copy_file(options.externalImuTrajectory,
+                options.output.parent_path() / "calibration_used/external_imu_motion.txt",
+                fs::copy_options::overwrite_existing);
+        }
+        const bool useFastLio = options.frontend == "fast-lio" || externalTrajectory;
         std::cout << "registration frontend: "
-                  << (useFastLio ? "FAST-LIO tightly coupled ESKF"
+                  << (externalTrajectory ? "external optimized IMU trajectory (GLIM replay)" : useFastLio ? "FAST-LIO tightly coupled ESKF"
                                  : (options.usePointToPlane ? "legacy adaptive voxel-plane" : "legacy GICP"));
         if (!useFastLio) {
             std::cout << ", legacy ESKF prediction: "
@@ -5240,6 +6847,17 @@ int main(int argc, char** argv) {
         LioEskf eskf(dataset.imu(), appliedGyroBias, calibration);
         std::unique_ptr<offline_lio::FastLioOffline> fastLio;
         offline_lio::Config fastLioConfig;
+        const auto startupWindow = options.startupStaticLock && useFastLio && !externalTrajectory
+            ? validatedStartupWindow(dataset.imu(), calibration.imuInitialization) : StartupStaticWindow{};
+        if (startupWindow.enabled()) {
+            fastLioConfig.stationary_begin_ns = startupWindow.begin;
+            fastLioConfig.stationary_end_ns = startupWindow.end;
+            std::cout << "startup stationary lock: validated IMU interval [" << startupWindow.begin
+                      << "," << startupWindow.end << "] ns; no extension beyond recorded end\n";
+        } else if (options.startupStaticLock) {
+            std::cout << "warning: startup stationary lock disabled (requires FAST-LIO and a "
+                         "stationary interval passing raw IMU validation)\n";
+        }
         if (useFastLio) {
             fastLioConfig.lidar_to_imu_rotation = calibration.lidarToImuR;
             fastLioConfig.lidar_to_imu_translation = calibration.lidarToImuT;
@@ -5256,7 +6874,7 @@ int main(int argc, char** argv) {
             fastLioConfig.plane_threshold = calibration.lioPlaneThreshold;
             // Match the MID360 surface filter used by the real-time mapper.
             // Final output remains dense; this voxel affects state estimation only.
-            fastLioConfig.registration_voxel = std::max(0.15, static_cast<double>(options.icpVoxel));
+            fastLioConfig.registration_voxel = std::max(0.05, static_cast<double>(options.icpVoxel));
             fastLioConfig.blind = options.blind;
             fastLioConfig.max_range = options.maxRange;
             std::vector<offline_lio::ImuSample> lioImu;
@@ -5264,30 +6882,9 @@ int main(int argc, char** argv) {
             for (const auto& sample : dataset.imu()) {
                 lioImu.push_back({sample.stamp, sample.gyro, sample.accel});
             }
-            fastLio = std::make_unique<offline_lio::FastLioOffline>(std::move(lioImu),
+            if (!externalTrajectory) fastLio = std::make_unique<offline_lio::FastLioOffline>(std::move(lioImu),
                                                                     fastLioConfig);
         }
-        StartupMotionInfo startupMotion;
-        if (options.startupStaticLock) {
-            startupMotion = detectStartupMotion(dataset.imu(), calibration.imuInitialization);
-        }
-        if (options.startupStaticLock && !startupMotion.enabled) {
-            std::cout << "warning: startup stationary lock disabled because validated IMU initialization is unavailable\n";
-        } else if (startupMotion.enabled && startupMotion.detected) {
-            std::size_t motionScan = 0;
-            while (motionScan < scans.size() &&
-                   lidarClockStamp(scans[motionScan]) < startupMotion.stamp) {
-                ++motionScan;
-            }
-            std::cout << "startup stationary lock: scans [0," << motionScan
-                      << ") fixed at the origin; sustained IMU motion begins at scan "
-                      << motionScan << " (gyro gate " << startupMotion.gyroThreshold
-                      << " rad/s, accel gate " << startupMotion.accelThreshold << " m/s^2)\n";
-        } else if (startupMotion.enabled) {
-            std::cout << "startup stationary lock: no sustained IMU motion detected; "
-                         "the capture remains fixed at the origin\n";
-        }
-
         std::vector<AcceptedScan> accepted;
         std::vector<TrajectoryRow> trajectory;
         std::vector<CloudPtr> localParts;
@@ -5309,6 +6906,8 @@ int main(int argc, char** argv) {
         std::int64_t previousTrackingStamp = 0;
         int rejected = 0;
         int failures = 0;
+        std::size_t preInitializationSkipped = 0;
+        std::size_t stationaryLockedScans = 0;
         std::size_t consecutiveRejected = 0;
         std::size_t maximumConsecutiveRejected = 0;
         std::size_t recoveredScans = 0;
@@ -5316,13 +6915,13 @@ int main(int argc, char** argv) {
         std::size_t translationDeskewScans = 0;
         std::vector<CloudPtr> keyClouds;
         std::vector<int> keyAcceptedIds;
-        CloudPtr previewAccum = std::make_shared<Cloud>();
+        offline_preview::Cloud previewAccum(options.previewVoxel, options.previewMaxPoints);
         std::size_t previewLastPublished = 0;
         if (options.preview) {
             std::error_code previewCleanupError;
             fs::remove(options.previewDir / "preview_pose.json", previewCleanupError);
-            writePreviewArtifacts(options.previewDir, previewAccum, trajectory, 0, scans.size(),
-                                  "registration", options.lidarColorNear, options.lidarColorFar);
+            writePreviewArtifacts(options.previewDir, previewAccum.points(), trajectory, 0, scans.size(),
+                                  "registration", options);
         }
 
         dataset.streamScans([&](const ScanMeta& scan, const std::vector<LidarPoint>& raw) {
@@ -5333,6 +6932,29 @@ int main(int argc, char** argv) {
                 // rosbag receive timestamp and is retained only for RGB
                 // pairing and human-readable trajectory output.
                 const std::int64_t scanTime = lidarClockStamp(scan);
+                if (startupWindow.enabled() && scanTime < startupWindow.begin) {
+                    ++preInitializationSkipped;
+                    trajectory.push_back({scan.index, scan.stamp, Vec3f::Zero(), 0., 0., 0,
+                                          0, false, "before_validated_startup_window"});
+                    return;
+                }
+                if (externalTrajectory) {
+                    std::uint32_t duration = 0;
+                    for (const auto& point : raw) duration = std::max(duration, point.offsetNs);
+                    if (duration < 1000000 || duration > 250000000) throw std::runtime_error("invalid sweep duration");
+                    auto motion = importedMotion->slice(scanTime, scanTime + duration);
+                    const auto& end = motion.back();
+                    Mat4d pose = Mat4d::Identity();
+                    pose.block<3,3>(0,0) = end.world_from_imu_rotation * calibration.lidarToImuR;
+                    pose.block<3,1>(0,3) = end.world_from_imu_rotation * calibration.lidarToImuT +
+                        end.world_from_imu_translation;
+                    worldFromCurrent = pose.cast<float>();
+                    accepted.push_back({scan.index, worldFromCurrent, worldFromCurrent, 1., 0., 0,
+                        static_cast<int>(raw.size()), false, Vec3f::Zero(), std::move(motion)});
+                    trajectory.push_back({scan.index,scan.stamp,worldFromCurrent.block<3,1>(0,3),
+                        1.,0.,0,static_cast<int>(raw.size()),true,"external_glim_trajectory"});
+                    return;
+                }
                 if (useFastLio) {
                     std::vector<offline_lio::LidarPoint> lioPoints;
                     lioPoints.reserve(raw.size());
@@ -5373,7 +6995,8 @@ int main(int argc, char** argv) {
                     accepted.push_back({scan.index, worldFromCurrent, worldFromCurrent,
                                         lioResult.fitness, lioResult.rmse, 0,
                                         static_cast<int>(lioResult.deskewed_points.size()),
-                                        false, Vec3f::Zero(), std::move(lioResult.motion)});
+                                        false, Vec3f::Zero(), std::move(lioResult.motion), lioResult.stationary_locked});
+                    if (lioResult.stationary_locked) ++stationaryLockedScans;
                     trajectory.push_back({scan.index, scan.stamp,
                                           worldFromCurrent.block<3, 1>(0, 3),
                                           lioResult.fitness, lioResult.rmse, 0,
@@ -5395,17 +7018,22 @@ int main(int argc, char** argv) {
                         keyClouds.push_back(boundedPreviewCloud(submapLocal, loopCloudVoxel, 12000));
                     }
                     if (options.preview) {
-                        *previewAccum += *worldCloud;
+                        std::vector<offline_preview::Point> display;
+                        display.reserve(raw.size());
+                        for (const auto& p : raw) {
+                            const auto local = offline_lio::FastLioOffline::deskewPoint(
+                                {Vec3d(p.x,p.y,p.z),p.offsetNs},accepted.back().lioMotion,fastLioConfig);
+                            if (!local.allFinite() || local.norm()<options.blind || local.norm()>options.maxRange) continue;
+                            const Vec3f w=(worldFromCurrent*Eigen::Vector4f(local.x(),local.y(),local.z(),1)).head<3>();
+                            display.push_back({w.x(),w.y(),w.z(),float(p.reflectivity)});
+                        }
+                        previewAccum.addFrame(display);
                         if (acceptedId == 0 ||
                             acceptedId + 1 >= previewLastPublished +
                                                     static_cast<std::size_t>(options.previewInterval)) {
-                            const auto preview = boundedPreviewCloud(previewAccum, options.previewVoxel,
-                                                                     options.previewMaxPoints, true);
-                            previewAccum = preview;
-                            writePreviewArtifacts(options.previewDir, preview, trajectory,
+                            writePreviewArtifacts(options.previewDir, previewAccum.points(), trajectory,
                                                   static_cast<std::size_t>(scan.index + 1), scans.size(),
-                                                  "registration", options.lidarColorNear,
-                                                  options.lidarColorFar);
+                                                  "registration", options);
                             previewLastPublished = static_cast<std::size_t>(acceptedId + 1);
                         }
                     }
@@ -5414,7 +7042,7 @@ int main(int argc, char** argv) {
                                   << " points=" << lioResult.deskewed_points.size()
                                   << " fitness=" << lioResult.fitness
                                   << " rmse=" << lioResult.rmse
-                                  << " lio=" << (lioResult.lidar_corrected ? "corrected" : "imu_bridge")
+                                  << " lio=" << (lioResult.stationary_locked ? "static" : lioResult.lidar_corrected ? "corrected" : "imu_bridge")
                                   << '\n';
                     }
                     return;
@@ -5435,8 +7063,7 @@ int main(int argc, char** argv) {
                 RegistrationResult odometry{worldFromCurrent, 0.0, std::numeric_limits<double>::infinity()};
                 bool odometryValid = false;
                 std::string reason = "seed";
-                const bool startupPoseLocked = startupMotion.enabled &&
-                    (!startupMotion.detected || scanTime < startupMotion.stamp);
+                const bool startupPoseLocked = false; // No unverified static lock in the legacy frontend.
                 if (mapCloud && startupPoseLocked) {
                     registration = {worldFromCurrent, 1.0, 0.0};
                     reason = "startup_stationary_lock";
@@ -5919,19 +7546,26 @@ int main(int argc, char** argv) {
                     keyClouds.push_back(boundedPreviewCloud(btcSubmap, loopCloudVoxel, 12000));
                 }
                 if (options.preview) {
-                    *previewAccum += *worldCloud;
+                    std::vector<offline_preview::Point> display;
+                    display.reserve(raw.size());
+                    std::uint32_t maxOffset=0;
+                    for (const auto& r:raw) maxOffset=std::max(maxOffset,r.offsetNs);
+                    for (const auto& p : raw) {
+                        Vec3f q(p.x,p.y,p.z);
+                        if (!usedRawFallback) {
+                            q=deskewPoint(p,scan.timebase,preintegrator,calibration);
+                            if (maxOffset) q+=float(p.offsetNs)/maxOffset*scanTranslationDeskewLocal;
+                        }
+                        if (!q.allFinite() || q.norm()<options.blind || q.norm()>options.maxRange) continue;
+                        const Vec3f w=(worldFromCurrent*Eigen::Vector4f(q.x(),q.y(),q.z(),1)).head<3>();
+                        display.push_back({w.x(),w.y(),w.z(),float(p.reflectivity)});
+                    }
+                    previewAccum.addFrame(display);
                     if (acceptedId == 0 ||
                         acceptedId + 1 >= previewLastPublished + static_cast<std::size_t>(options.previewInterval)) {
-                        const auto preview = boundedPreviewCloud(previewAccum, options.previewVoxel,
-                                                                 options.previewMaxPoints, true);
-                        // Keep the in-memory accumulator bounded as well as
-                        // the published preview.  Otherwise a one-hour run
-                        // would retain every raw preview point even though the
-                        // viewer only needs a small snapshot.
-                        previewAccum = preview;
-                        writePreviewArtifacts(options.previewDir, preview, trajectory,
+                        writePreviewArtifacts(options.previewDir, previewAccum.points(), trajectory,
                                               static_cast<std::size_t>(scan.index + 1), scans.size(),
-                                              "registration", options.lidarColorNear, options.lidarColorFar);
+                                              "registration", options);
                         previewLastPublished = static_cast<std::size_t>(acceptedId + 1);
                     }
                 }
@@ -5955,17 +7589,11 @@ int main(int argc, char** argv) {
                                      "); refusing to publish an incomplete map");
         }
 
+        std::cout << "startup stationary lock: " << stationaryLockedScans << " scans locked, "
+                  << preInitializationSkipped << " pre-initialization scans skipped\n";
         const auto [optimizedPoses, loopEdges] = optimizePoseGraph(accepted, keyClouds, keyAcceptedIds, options);
         const std::size_t poseGraphKeyframeCount = keyAcceptedIds.size();
         for (std::size_t i = 0; i < accepted.size(); ++i) accepted[i].optimizedPose = optimizedPoses[i];
-        if (startupMotion.enabled) {
-            for (auto& item : accepted) {
-                const auto& meta = scans[static_cast<std::size_t>(item.scanIndex)];
-                if (!startupMotion.detected || lidarClockStamp(meta) < startupMotion.stamp) {
-                    item.optimizedPose = item.initialPose;
-                }
-            }
-        }
         std::cout << "pose graph: " << loopEdges << " validated loop closures\n";
 
         // Loop descriptors, local GICP clouds and the registration plane map
@@ -5987,6 +7615,131 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < accepted.size(); ++i) {
             acceptedByScan[accepted[i].scanIndex] = i;
         }
+        std::size_t multiScanWindows = 0, multiScanAccepted = 0, multiScanCorrected = 0;
+        double multiScanMaximumTranslation = 0, multiScanMaximumRotation = 0;
+        if (options.localMultiScan && useFastLio && !externalTrajectory) {
+            std::cout << "local multi-scan: bounded joint pose/plane refinement before voxel fusion\n";
+            AtomicTextFile auditFile(options.output.parent_path() / "local_multi_scan.csv");
+            auto& audit = auditFile.stream();
+            audit << "first_scan,last_scan,accepted,planes,withheld_points,before_rmse,after_rmse,max_translation,max_rotation,reason,objective_before,objective_after,iterations,withheld_planes\n";
+            std::deque<offline_joint::Frame> window;
+            std::vector<Mat4f> originalPoses;
+            for (const auto& scan : accepted) originalPoses.push_back(scan.optimizedPose);
+            const std::size_t windowSize = static_cast<std::size_t>(options.jointWindowScans), stride = windowSize / 2;
+            const auto refineWindow = [&]() {
+                if (window.size() < 5) return;
+                const bool moving = std::any_of(window.begin(), window.end(),
+                    [](const auto& frame) { return !frame.fixed; });
+                if (!moving) return;
+                std::vector<offline_joint::Frame> frames(window.begin(), window.end());
+                auto report = offline_joint::refine(frames);
+                // Overlapping windows must respect the original trajectory's
+                // bounds, rather than accumulating individually small updates.
+                if (report.accepted) {
+                    for (const auto& frame : frames) {
+                        const auto id = acceptedByScan.at(frame.id);
+                        const Mat4f candidate = frame.pose.cast<float>();
+                        if ((candidate.block<3,1>(0,3)-originalPoses[id].block<3,1>(0,3)).norm() > .025f ||
+                            rotationAngleDeg(candidate, originalPoses[id]) > .5) {
+                            report.accepted = false; break;
+                        }
+                    }
+                }
+                ++multiScanWindows;
+                audit << frames.front().id << ',' << frames.back().id << ',' << report.accepted
+                      << ',' << report.planes << ',' << report.validation_points << ','
+                      << report.validation_before << ',' << report.validation_after << ','
+                      << report.max_translation << ',' << report.max_rotation << ',' << report.reason
+                      << ',' << report.objective_before << ',' << report.objective_after
+                      << ',' << report.iterations << ',' << report.validation_planes << '\n';
+                if (!report.accepted) return;
+                ++multiScanAccepted;
+                multiScanMaximumTranslation = std::max(multiScanMaximumTranslation, report.max_translation);
+                multiScanMaximumRotation = std::max(multiScanMaximumRotation, report.max_rotation);
+                for (std::size_t i = 0; i < frames.size(); ++i) {
+                    const auto found = acceptedByScan.find(frames[i].id);
+                    if (found == acceptedByScan.end()) continue;
+                    auto& scan = accepted[found->second];
+                    if (scan.stationaryLocked) continue;
+                    if ((scan.optimizedPose.cast<double>() - frames[i].pose).norm() > 1e-8) {
+                        scan.optimizedPose = frames[i].pose.cast<float>();
+                        ++multiScanCorrected;
+                    }
+                    window[i].pose = frames[i].pose;
+                }
+                std::cout << "local multi-scan " << frames.front().id << '-' << frames.back().id
+                          << ": withheld RMSE " << report.validation_before << " -> "
+                          << report.validation_after << " m" << std::endl;
+            };
+            dataset.streamScans([&](const ScanMeta& scan, const std::vector<LidarPoint>& raw) {
+                const auto found = acceptedByScan.find(scan.index);
+                if (found == acceptedByScan.end()) return;
+                const auto& saved = accepted[found->second];
+                if (!window.empty() && scan.index != window.back().id + 1) {
+                    refineWindow();
+                    window.clear();
+                }
+                offline_joint::Frame frame;
+                frame.id = scan.index;
+                frame.pose = saved.optimizedPose.cast<double>();
+                frame.fixed = saved.stationaryLocked;
+                frame.points.reserve(raw.size());
+                for (const auto& p : raw) {
+                    const offline_lio::LidarPoint point{Vec3d(p.x,p.y,p.z),p.offsetNs};
+                    const Vec3f corrected = offline_lio::FastLioOffline::deskewPoint(
+                        point, saved.lioMotion, fastLioConfig);
+                    if (corrected.allFinite() && corrected.norm() >= options.blind &&
+                        corrected.norm() <= options.maxRange) frame.points.push_back(corrected);
+                }
+                window.push_back(std::move(frame));
+                if (window.size() == windowSize) {
+                    refineWindow();
+                    for (std::size_t i = 0; i < stride; ++i) window.pop_front();
+                }
+            }, scans.size());
+            refineWindow();
+            auditFile.commit();
+            std::cout << "local multi-scan: " << multiScanAccepted << '/' << multiScanWindows
+                      << " windows accepted, " << multiScanCorrected << " pose updates\n";
+        }
+        offline_bundle::Report spatialReport;
+        if (options.spatialBundle && useFastLio && !externalTrajectory) {
+            std::vector<offline_joint::Frame> frames;
+            frames.reserve(accepted.size());
+            dataset.streamScans([&](const ScanMeta& scan,const std::vector<LidarPoint>& raw) {
+                const auto found=acceptedByScan.find(scan.index);
+                if(found==acceptedByScan.end())return;
+                const auto& saved=accepted[found->second];
+                offline_joint::Frame f;f.id=scan.index;f.fixed=saved.stationaryLocked;
+                f.pose=saved.optimizedPose.cast<double>();
+                const std::size_t stride=std::max<std::size_t>(1,(raw.size()+2399)/2400);
+                for(std::size_t i=0;i<raw.size();i+=stride) {
+                    const auto& p=raw[i];
+                    const Vec3f q=offline_lio::FastLioOffline::deskewPoint(
+                        {Vec3d(p.x,p.y,p.z),p.offsetNs},saved.lioMotion,fastLioConfig);
+                    if(q.allFinite() && q.norm()>=options.blind && q.norm()<=options.maxRange)f.points.push_back(q);
+                }
+                frames.push_back(std::move(f));
+            },scans.size());
+            std::cout<<"global spatial bundle: "<<frames.size()<<" scans, independent withheld cells"<<std::endl;
+            spatialReport=offline_bundle::refine(frames);
+            if(spatialReport.accepted)for(const auto& f:frames) {
+                auto& saved=accepted[acceptedByScan.at(f.id)];
+                if(!saved.stationaryLocked)saved.optimizedPose=f.pose.cast<float>();
+            }
+            AtomicTextFile reportFile(options.output.parent_path()/"spatial_bundle.json");
+            reportFile.stream()<<"{\n  \"accepted\": "<<(spatialReport.accepted?"true":"false")
+                <<",\n  \"reason\": \""<<spatialReport.reason<<"\",\n  \"planes\": "<<spatialReport.planes
+                <<",\n  \"validation_planes\": "<<spatialReport.validationPlanes
+                <<",\n  \"validation_points\": "<<spatialReport.validationPoints
+                <<",\n  \"heldout_before_m\": "<<spatialReport.before
+                <<",\n  \"heldout_after_m\": "<<spatialReport.after
+                <<",\n  \"maximum_translation_m\": "<<spatialReport.maxTranslation
+                <<",\n  \"maximum_rotation_rad\": "<<spatialReport.maxRotation<<"\n}\n";
+            reportFile.commit();
+            std::cout<<"global spatial bundle: "<<spatialReport.reason<<" heldout "
+                <<spatialReport.before<<" -> "<<spatialReport.after<<" m"<<std::endl;
+        }
         std::size_t finalRefinedScans = 0;
         std::size_t finalRefinementRejected = 0;
         if (options.finalPoseRefinement && !useFastLio) {
@@ -5999,8 +7752,7 @@ int main(int argc, char** argv) {
                 const std::size_t id = found->second;
                 try {
                     Mat4f pose = accepted[id].optimizedPose;
-                    const bool startupPoseLocked = startupMotion.enabled &&
-                        (!startupMotion.detected || lidarClockStamp(scan) < startupMotion.stamp);
+                    const bool startupPoseLocked = accepted[id].stationaryLocked;
                     auto pointValues = processedPoints(scan, raw, preintegrator, calibration,
                                                        options,
                                                        accepted[id].translationDeskewLocal);
@@ -6054,16 +7806,15 @@ int main(int argc, char** argv) {
                     row.position = accepted[found->second].optimizedPose.block<3, 1>(0, 3);
                 }
             }
-            previewAccum->clear();
-            writePreviewArtifacts(options.previewDir, previewAccum, trajectory,
-                                  0, accepted.size(), "fusion",
-                                  options.lidarColorNear, options.lidarColorFar);
+            previewAccum.clear();
+            writePreviewArtifacts(options.previewDir, previewAccum.points(), trajectory,
+                                  0, accepted.size(), "fusion", options);
         }
 
         DiskVoxelFusion lidarFusion(scratch, "lidar_depth", options.lidarMapVoxel,
                                     options.fusionCachePoints, options.fusionMergeFanIn);
         DiskVoxelFusion rgbFusion(scratch, "rgb", options.mapVoxel,
-                                  options.fusionCachePoints, options.fusionMergeFanIn);
+                                  options.fusionCachePoints, options.fusionMergeFanIn, options.rgbBestColor);
         std::unordered_map<int, std::size_t> trajectoryByScan;
         trajectoryByScan.reserve(trajectory.size());
         for (std::size_t i = 0; i < trajectory.size(); ++i) trajectoryByScan[trajectory[i].index] = i;
@@ -6071,7 +7822,17 @@ int main(int argc, char** argv) {
         std::uint64_t blurredImagesSkipped = 0;
         int fusionFailures = 0;
         ImageCache imageCache(options.imageCacheSize);
-        CloudPtr fusionPreviewAccum = std::make_shared<Cloud>();
+        const RgbPoseTimeline rgbTimeline(accepted, calibration);
+        if(useFastLio) writeMetricPoseExports(options.output.parent_path(),accepted,dataset.rgb(),rgbTimeline);
+        const auto rgbScans = !options.lidarOnly && useFastLio ? selectRgbKeyframes(accepted, scans, dataset.rgb(),
+            rgbTimeline, options, imageCache) : scans;
+        const bool finalRgbUsesLidar = options.rgbMapReprojection && useFastLio && options.rgbFromLidarGeometry;
+        std::unordered_map<std::string, std::pair<std::uint64_t, std::uint64_t>> rgbUsage;
+        std::unordered_map<std::string, std::uint32_t> rgbSourceIds;
+        for (std::size_t i = 0; i < dataset.rgb().size(); ++i) {
+            rgbSourceIds.emplace(dataset.rgb()[i].image.generic_string(), static_cast<std::uint32_t>(i + 1));
+        }
+        offline_preview::Cloud fusionPreviewAccum(options.previewVoxel, options.previewMaxPoints);
         std::size_t fusionLastPublished = 0;
         dataset.streamScans([&](const ScanMeta& scan, const std::vector<LidarPoint>& raw) {
             try {
@@ -6101,25 +7862,33 @@ int main(int argc, char** argv) {
                 std::vector<WeightedPoint> lidarOnly;
                 int projected = 0;
                 bool imageRejectedForBlur = false;
+                const auto& rgbScan = rgbScans[static_cast<std::size_t>(scan.index)];
                 auto geometry = motionCompensatedGeometry(raw, startPose, scanDurationNs,
-                                                           scan, preintegrator, calibration, options,
+                                                           rgbScan, preintegrator, calibration, options,
                                                            imageCache,
                                                            projected, &rgbOnly, &lidarOnly,
                                                            &imageRejectedForBlur,
                                                            !accepted[acceptedId].usedRawFallback,
                                                            accepted[acceptedId].translationDeskewLocal,
                                                            useFastLio ? &accepted[acceptedId].lioMotion : nullptr,
-                                                           useFastLio ? &fastLioConfig : nullptr);
+                                                           useFastLio ? &fastLioConfig : nullptr,
+                                                           useFastLio ? &rgbTimeline : nullptr);
                 if (imageRejectedForBlur) ++blurredImagesSkipped;
                 if (options.preview) {
-                    for (const auto& point : geometry) {
-                        fusionPreviewAccum->push_back(pcl::PointXYZ(point.x, point.y, point.z));
-                    }
+                    fusionPreviewAccum.addFrame(lidarOnly);
                 }
-                lidarFusion.add(lidarOnly);
+                if (options.rgbDirectColor && !rgbOnly.empty()) {
+                    const auto source=rgbSourceIds.find(rgbScan.image.generic_string());
+                    if(source!=rgbSourceIds.end()) for(auto& point:lidarOnly) point.sourceImage=source->second;
+                }
+                lidarFusion.addFrame(lidarOnly);
                 if (!rgbOnly.empty()) {
+                    const auto source = rgbSourceIds.find(rgbScan.image.generic_string());
+                    if (source != rgbSourceIds.end()) for (auto& point : rgbOnly) point.sourceImage = source->second;
                     totalColored += static_cast<std::uint64_t>(rgbOnly.size());
-                    rgbFusion.add(rgbOnly);
+                    if (!finalRgbUsesLidar) rgbFusion.addFrame(rgbOnly);
+                    auto& usage = rgbUsage[rgbScan.image.generic_string()];
+                    ++usage.first; usage.second += rgbOnly.size();
                 }
                 accepted[acceptedId].projected = projected;
                 const auto trajectoryFound = trajectoryByScan.find(scan.index);
@@ -6137,14 +7906,8 @@ int main(int argc, char** argv) {
                 if (options.preview &&
                     (acceptedId == 0 || acceptedId + 1 >= fusionLastPublished +
                                                    static_cast<std::size_t>(options.previewInterval))) {
-                    const auto preview = boundedPreviewCloud(fusionPreviewAccum, options.previewVoxel,
-                                                             options.previewMaxPoints, true);
-                    // Same bounded-snapshot policy as the registration pass;
-                    // the final fusion preview must not grow with capture time.
-                    fusionPreviewAccum = preview;
-                    writePreviewArtifacts(options.previewDir, preview, trajectory,
-                                          acceptedId + 1, accepted.size(), "fusion",
-                                          options.lidarColorNear, options.lidarColorFar);
+                    writePreviewArtifacts(options.previewDir, fusionPreviewAccum.points(), trajectory,
+                                          acceptedId + 1, accepted.size(), "fusion", options);
                     fusionLastPublished = acceptedId + 1;
                 }
             } catch (const std::exception& error) {
@@ -6163,12 +7926,43 @@ int main(int argc, char** argv) {
         // as one process-wide vector, so peak memory depends on local scene
         // density rather than capture duration or total map size.
             const fs::path lidarOutput = options.output.parent_path() / "lidar_registered.ply";
-        const fs::path meshOutput = options.output.parent_path() / "mesh_ready.ply";
+        const bool reprojectRgb=!options.lidarOnly && options.rgbMapReprojection && useFastLio && !dataset.rgb().empty();
+        std::vector<DiskVoxelFusion::SpatialChunk> lidarTiles,rgbTiles;
         const auto lidarStats = finalizeProductStreaming(lidarFusion, "lidar", lidarOutput,
-                                                         scratch, options, true,
-                                                         meshOutput, options.meshVoxel);
-        const auto rgbStats = finalizeProductStreaming(rgbFusion, "RGB", options.output,
-                                                       scratch, options);
+                                                         scratch, options,true,reprojectRgb?&lidarTiles:nullptr);
+        // Final RGB uses finalized LiDAR coordinates. Filtering/smoothing a
+        // second intermediate geometry would be discarded by that pass.
+        const bool skipIntermediateRgbGeometry = reprojectRgb && options.rgbFromLidarGeometry;
+        StreamingProductStats rgbStats;
+        if (!options.lidarOnly && !skipIntermediateRgbGeometry) {
+            rgbStats = finalizeProductStreaming(rgbFusion, "RGB", options.output,
+                                                scratch, options,true,reprojectRgb?&rgbTiles:nullptr);
+        }
+        if(reprojectRgb) {
+            reprojectFinalRgb(lidarTiles,rgbTiles,dataset.rgb(),rgbUsage,rgbTimeline,
+                              calibration,options,scratch,imageCache,rgbStats);
+            for(const auto& tile:lidarTiles) fs::remove(tile.path);
+            for(const auto& tile:rgbTiles) fs::remove(tile.path);
+        }
+        writePointRetentionSvg(options.output.parent_path() / "point_retention.svg",
+                               lidarStats, rgbStats);
+        writeFusionStats(options.output.parent_path() / "fusion_stats.json", lidarStats, rgbStats, options);
+        {
+            AtomicTextFile usageFile(options.output.parent_path() / "rgb_frame_usage.csv");
+            auto& out = usageFile.stream();
+            out << "image_file,used_scan_count,projected_point_count,final_rgb_point_count,disposition\n";
+            for (std::size_t i = 0; i < dataset.rgb().size(); ++i) {
+                const auto& image = dataset.rgb()[i];
+                const auto found = rgbUsage.find(image.image.generic_string());
+                const auto counts = found == rgbUsage.end() ? std::pair<std::uint64_t, std::uint64_t>{0, 0} : found->second;
+                const auto final = rgbStats.sourceImagePoints.find(static_cast<std::uint32_t>(i + 1));
+                const auto finalCount = final == rgbStats.sourceImagePoints.end() ? 0ULL : final->second;
+                out << '"' << image.image.generic_string() << "\"," << counts.first << ',' << counts.second
+                    << ',' << finalCount << ',' << (!options.rgbBestColor ? "mixed_colour_no_single_source" :
+                        (finalCount ? "used_in_final_map" : (counts.first ? "not_retained" : "not_selected"))) << '\n';
+            }
+            usageFile.commit();
+        }
         // Older builds produced a third mixed-colour geometry product.  It is
         // redundant with the two explicit products and can be mistaken for a
         // current result when reusing an output directory.
@@ -6178,11 +7972,8 @@ int main(int argc, char** argv) {
         writeTrajectorySvg(options.output.parent_path() / "trajectory.svg", trajectory);
         writeRegistrationQualitySvg(options.output.parent_path() / "registration_quality.svg", trajectory);
         if (options.preview) {
-            const auto preview = boundedPreviewCloud(fusionPreviewAccum, options.previewVoxel,
-                                                     options.previewMaxPoints, true);
-            fusionPreviewAccum = preview;
-            writePreviewArtifacts(options.previewDir, preview, trajectory, accepted.size(), accepted.size(),
-                                  "complete", options.lidarColorNear, options.lidarColorFar);
+            writePreviewArtifacts(options.previewDir, fusionPreviewAccum.points(), trajectory, accepted.size(), accepted.size(),
+                                  "complete", options);
             if (!accepted.empty()) {
                 const int lastScan = accepted.back().scanIndex;
                 for (auto it = trajectory.rbegin(); it != trajectory.rend(); ++it) {
@@ -6199,13 +7990,25 @@ int main(int argc, char** argv) {
               << "  \"unique_scans\": " << scans.size() << ",\n"
               << "  \"accepted_scans\": " << accepted.size() << ",\n"
               << "  \"rejected_scans\": " << rejected << ",\n"
+              << "  \"startup_static_locked_scans\": " << stationaryLockedScans << ",\n"
+              << "  \"pre_initialization_skipped_scans\": " << preInitializationSkipped << ",\n"
+              << "  \"startup_static_begin_ns\": " << startupWindow.begin << ",\n"
+              << "  \"startup_static_end_ns\": " << startupWindow.end << ",\n"
               << "  \"recovered_scans\": " << recoveredScans << ",\n"
               << "  \"raw_fallback_scans\": " << rawFallbackScans << ",\n"
               << "  \"translation_deskew_scans\": " << translationDeskewScans << ",\n"
               << "  \"max_consecutive_rejected\": " << maximumConsecutiveRejected << ",\n"
               << "  \"failed_scans\": " << failures << ",\n"
+              << "  \"geometry_backend\": \"" << (externalTrajectory ? "GLIM external optimized trajectory" : options.frontend) << "\",\n"
               << "  \"fusion_failures\": " << fusionFailures << ",\n"
               << "  \"pose_graph_loop_edges\": " << loopEdges << ",\n"
+              << "  \"local_multi_scan_enabled\": " << (options.localMultiScan && useFastLio && !externalTrajectory ? "true" : "false") << ",\n"
+              << "  \"local_multi_scan_windows\": " << multiScanWindows << ",\n"
+              << "  \"local_multi_scan_window_scans\": " << options.jointWindowScans << ",\n"
+              << "  \"local_multi_scan_accepted_windows\": " << multiScanAccepted << ",\n"
+              << "  \"local_multi_scan_pose_updates\": " << multiScanCorrected << ",\n"
+              << "  \"local_multi_scan_max_translation_m\": " << multiScanMaximumTranslation << ",\n"
+              << "  \"local_multi_scan_max_rotation_rad\": " << multiScanMaximumRotation << ",\n"
               << "  \"final_pose_refinement_enabled\": "
               << (options.finalPoseRefinement && !useFastLio ? "true" : "false") << ",\n"
               << "  \"final_pose_refined_scans\": " << finalRefinedScans << ",\n"
@@ -6219,6 +8022,13 @@ int main(int argc, char** argv) {
 #endif
               << "  \"lidar_points_before_isolation\": " << lidarStats.beforeIsolation << ",\n"
               << "  \"rgb_points_before_isolation\": " << rgbStats.beforeIsolation << ",\n"
+              << "  \"multiview_support_applied\": "
+              << (lidarStats.supportApplied ? "true" : "false") << ",\n"
+              << "  \"lidar_min_frame_support\": " << options.lidarMinFrameSupport << ",\n"
+              << "  \"support_radius_m\": " << options.supportRadius << ",\n"
+              << "  \"support_min_neighbors\": " << options.supportMinNeighbors << ",\n"
+              << "  \"lidar_support_removed\": " << lidarStats.supportRemoved << ",\n"
+              << "  \"lidar_points_after_support\": " << lidarStats.afterSupport << ",\n"
               << "  \"lidar_isolation_removed\": "
               << (lidarStats.beforeIsolation - lidarStats.afterIsolation) << ",\n"
               << "  \"lidar_edge_plane_removed\": "
@@ -6228,23 +8038,108 @@ int main(int argc, char** argv) {
               << "  \"lidar_points_after_isolation\": " << lidarStats.afterIsolation << ",\n"
               << "  \"rgb_points_after_isolation\": " << rgbStats.afterIsolation << ",\n"
               << "  \"lidar_statistical_removed\": "
-              << (lidarStats.afterIsolation - lidarStats.afterDenoise) << ",\n"
+              << (lidarStats.afterEdgePlane - lidarStats.afterDenoise) << ",\n"
               << "  \"rgb_statistical_removed\": "
-              << (rgbStats.afterIsolation - rgbStats.afterDenoise) << ",\n"
+              << (rgbStats.afterEdgePlane - rgbStats.afterDenoise) << ",\n"
               << "  \"lidar_points_after_denoise\": " << lidarStats.afterDenoise << ",\n"
+              << "  \"lidar_points_after_surface\": " << lidarStats.afterSurface << ",\n"
+              << "  \"lidar_surface_fusion_enabled\": " << (options.surfaceFusion ? "true" : "false") << ",\n"
+              << "  \"surface_mode\": \"" << (options.surface.reconstructSurface ? "sheets" : "legacy") << "\",\n"
+              << "  \"surface_reconstruction_radius_m\": " << options.surface.reconstructionRadius << ",\n"
+              << "  \"surface_reconstruction_strength\": " << options.surface.reconstructionStrength << ",\n"
+              << "  \"surface_reconstruction_models\": " << lidarStats.surface.reconstructionModels << ",\n"
+              << "  \"surface_reconstruction_ambiguous_points\": " << lidarStats.surface.reconstructionAmbiguous << ",\n"
+              << "  \"surface_wide_support\": " << (options.surface.reconstructionWideSupport ? "true" : "false") << ",\n"
+              << "  \"surface_multiscale\": " << (options.surface.reconstructionMultiscale ? "true" : "false") << ",\n"
+              << "  \"surface_fine_guard\": " << (options.surface.reconstructionFineGuard ? "true" : "false") << ",\n"
+              << "  \"surface_details\": " << (options.surface.reconstructionDetails ? "true" : "false") << ",\n"
+              << "  \"surface_layers_experimental\": " << (options.surface.reconstructionLayers ? "true" : "false") << ",\n"
+              << "  \"surface_layer_models\": " << lidarStats.surface.layerModels << ",\n"
+              << "  \"surface_layer_corrected\": " << lidarStats.surface.layerCorrected << ",\n"
+              << "  \"surface_layer_ambiguous\": " << lidarStats.surface.layerAmbiguous << ",\n"
+              << "  \"surface_detail_models\": " << lidarStats.surface.detailModels << ",\n"
+              << "  \"surface_detail_corrected\": " << lidarStats.surface.detailCorrected << ",\n"
+              << "  \"surface_corners_experimental\": " << (options.surface.reconstructionCorners ? "true" : "false") << ",\n"
+              << "  \"surface_corner_models\": " << lidarStats.surface.cornerModels << ",\n"
+              << "  \"surface_corner_corrected\": " << lidarStats.surface.cornerCorrected << ",\n"
+              << "  \"surface_no_support\": " << lidarStats.surface.reconstructionNoSupport << ",\n"
+              << "  \"surface_normal_conflict\": " << lidarStats.surface.reconstructionNormalConflict << ",\n"
+              << "  \"surface_depth_conflict\": " << lidarStats.surface.reconstructionDepthConflict << ",\n"
+              << "  \"surface_structure_protected\": " << lidarStats.surface.reconstructionProtected << ",\n"
+              << "  \"surface_displacement_limited\": " << lidarStats.surface.reconstructionLimited << ",\n"
+              << "  \"lidar_surface_corrected\": " << lidarStats.surface.corrected << ",\n"
+              << "  \"adaptive_planar_enabled\": " << (options.surface.adaptivePlanar ? "true" : "false") << ",\n"
+              << "  \"lidar_planar_models\": " << lidarStats.surface.planarModels << ",\n"
+              << "  \"lidar_adaptive_corrected\": " << lidarStats.surface.adaptiveCorrected << ",\n"
+              << "  \"surface_accepted_support_only\": true,\n"
+              << "  \"surface_model_consensus_enabled\": " << (options.surface.modelConsensus ? "true" : "false") << ",\n"
+              << "  \"lidar_consensus_corrected\": " << lidarStats.surface.consensusCorrected << ",\n"
+              << "  \"lidar_surface_rejected\": " << lidarStats.surface.rejected << ",\n"
+              << "  \"lidar_surface_unchanged\": " << lidarStats.surface.unchanged << ",\n"
+              << "  \"lidar_surface_mean_displacement_m\": "
+              << (lidarStats.surface.corrected ? lidarStats.surface.displacementSum /
+                  static_cast<double>(lidarStats.surface.corrected) : 0.0) << ",\n"
+              << "  \"lidar_surface_max_displacement_m\": " << lidarStats.surface.maxDisplacement << ",\n"
+              << "  \"surface_radius_m\": " << options.surface.radius << ",\n"
+              << "  \"surface_strength\": " << options.surface.strength << ",\n"
               << "  \"rgb_points_after_denoise\": " << rgbStats.afterDenoise << ",\n"
               << "  \"lidar_filter_tiles\": " << lidarStats.tileCount << ",\n"
               << "  \"rgb_filter_tiles\": " << rgbStats.tileCount << ",\n"
               << "  \"icp_voxel_m\": " << options.icpVoxel << ",\n"
+              << "  \"lio_map_voxel_m\": " << calibration.lioVoxelSize << ",\n"
+              << "  \"lio_plane_threshold_m2\": " << calibration.lioPlaneThreshold << ",\n"
+              << "  \"blind_m\": " << options.blind << ",\n"
+              << "  \"max_range_m\": " << options.maxRange << ",\n"
+              << "  \"edge_plane_residual_m\": " << options.edgePlaneResidual << ",\n"
               << "  \"map_voxel_m\": " << options.mapVoxel << ",\n"
               << "  \"lidar_map_voxel_m\": " << options.lidarMapVoxel << ",\n"
               << "  \"registration_frontend\": \""
-              << (useFastLio ? "fast_lio_tightly_coupled"
+              << (externalTrajectory ? "glim_external_optimized" : useFastLio ? "fast_lio_tightly_coupled"
                              : (options.usePointToPlane ? "legacy_adaptive_voxel_plane" : "legacy_gicp"))
               << "\",\n"
               << "  \"eskf_prediction_enabled\": "
               << (useFastLio || options.useEskfPrediction ? "true" : "false") << ",\n"
               << "  \"image_time_offset_s\": " << calibration.imageTimeOffsetSec << ",\n"
+              << "  \"rgb_clock\": \"" << options.rgbClock << "\",\n"
+              << "  \"rgb_motion_compensation\": " << (useFastLio ? "true" : "false") << ",\n"
+              << "  \"rgb_map_reprojection\": " << (reprojectRgb ? "true" : "false") << ",\n"
+              << "  \"rgb_direct_color\": " << (options.rgbDirectColor ? "true" : "false") << ",\n"
+              << "  \"rgb_occlusion_check\": " << (options.rgbOcclusionCheck ? "true" : "false") << ",\n"
+              << "  \"rgb_photometric_refinement_enabled\": " << (options.rgbPhotometricRefinement ? "true" : "false") << ",\n"
+              << "  \"rgb_geometric_refinement_enabled\": " << (options.rgbGeometricRefinement ? "true" : "false") << ",\n"
+              << "  \"rgb_geometric_windows\": " << rgbStats.rgbGeometryWindows << ",\n"
+              << "  \"rgb_geometric_accepted_windows\": " << rgbStats.rgbGeometryAccepted << ",\n"
+              << "  \"rgb_geometric_changed_cameras\": " << rgbStats.rgbGeometryCameras << ",\n"
+              << "  \"rgb_photometric_windows\": " << rgbStats.rgbRefinementWindows << ",\n"
+              << "  \"rgb_photometric_accepted_windows\": " << rgbStats.rgbRefinementAccepted << ",\n"
+              << "  \"rgb_photometric_changed_cameras\": " << rgbStats.rgbRefinedCameras << ",\n"
+              << "  \"rgb_intermediate_geometry_skipped\": " << (skipIntermediateRgbGeometry ? "true" : "false") << ",\n"
+              << "  \"rgb_map_reprojection_candidates\": " << rgbStats.mapReprojectionCandidates << ",\n"
+              << "  \"rgb_map_reprojection_unseen\": " << rgbStats.mapReprojectionUnseen << ",\n"
+              << "  \"rgb_map_occluded_projections\": " << rgbStats.mapReprojectionOccludedTests << ",\n"
+              << "  \"rgb_coverage_selection_enabled\": " << (!options.rgbDirectColor && options.rgbCoverageSelection ? "true" : "false") << ",\n"
+              << "  \"rgb_valid_camera_candidates\": " << rgbStats.rgbValidCameras << ",\n"
+              << "  \"rgb_selected_camera_candidates\": " << rgbStats.rgbSelectedCameras << ",\n"
+              << "  \"rgb_additional_camera_candidates\": " << rgbStats.rgbAddedCameras << ",\n"
+              << "  \"rgb_images_available\": " << dataset.rgb().size() << ",\n"
+              << "  \"rgb_images_used\": " << rgbUsage.size() << ",\n"
+              << "  \"rgb_images_contributing_final_map\": " << rgbStats.sourceImagePoints.size() << ",\n"
+              << "  \"rgb_photo_copies_enabled\": " << (options.exportRgbKeyframes ? "true" : "false") << ",\n"
+              << "  \"rgb_keyframes_enabled\": " << (options.rgbKeyframes && useFastLio ? "true" : "false") << ",\n"
+              << "  \"rgb_best_color_enabled\": " << (options.rgbBestColor ? "true" : "false") << ",\n"
+              << "  \"rgb_surface_fusion_enabled\": " << (rgbStats.surfaceApplied ? "true" : "false") << ",\n"
+              << "  \"rgb_geometry_source\": \"" << (skipIntermediateRgbGeometry ? "finalized_lidar" : "per_scan_rgb") << "\",\n"
+              << "  \"rgb_geometry_surface_fusion_enabled\": "
+              << ((skipIntermediateRgbGeometry ? lidarStats.surfaceApplied : rgbStats.surfaceApplied) ? "true" : "false") << ",\n"
+              << "  \"rgb_surface_corrected\": " << rgbStats.surface.corrected << ",\n"
+              << "  \"rgb_surface_rejected\": " << rgbStats.surface.rejected << ",\n"
+              << "  \"rgb_surface_unchanged\": " << rgbStats.surface.unchanged << ",\n"
+              << "  \"rgb_surface_mean_displacement_m\": "
+              << (rgbStats.surface.corrected ? rgbStats.surface.displacementSum /
+                  static_cast<double>(rgbStats.surface.corrected) : 0.0) << ",\n"
+              << "  \"rgb_surface_max_displacement_m\": " << rgbStats.surface.maxDisplacement << ",\n"
+              << "  \"rgb_points_after_surface\": " << rgbStats.afterSurface << ",\n"
+              << "  \"max_rgb_pairing_s\": " << options.maxRgbPairingSec << ",\n"
               << "  \"imu_time_offset_s\": " << calibration.imuTimeOffsetSec << ",\n"
               << "  \"imu_applied_timestamp_correction_s\": "
               << static_cast<double>(dataset.imuClockOffsetNs()) * 1e-9 << ",\n"
@@ -6279,12 +8174,21 @@ int main(int argc, char** argv) {
               << "  \"preview_voxel_m\": " << options.previewVoxel << ",\n"
               << "  \"preview_max_points\": " << options.previewMaxPoints << ",\n"
               << "  \"quality_graph\": \"registration_quality.svg\",\n"
+              << "  \"point_retention_graph\": \"point_retention.svg\",\n"
               << "  \"isolation_radius_m\": " << options.isolationRadius << ",\n"
               << "  \"isolation_min_neighbors\": " << options.isolationMinNeighbors << ",\n"
-              << "  \"lidar_color_near_m\": " << options.lidarColorNear << ",\n"
-              << "  \"lidar_color_far_m\": " << options.lidarColorFar << ",\n"
-              << "  \"lidar_color_gamma\": " << options.lidarColorGamma << ",\n"
-              << "  \"lidar_color_bands\": " << options.lidarColorBands << ",\n"
+              << "  \"lidar_isolation_radius_m\": " << options.lidarIsolationRadius << ",\n"
+              << "  \"lidar_isolation_min_neighbors\": " << options.lidarIsolationMinNeighbors << ",\n"
+              << "  \"lidar_color_mode\": \"" << options.lidarColorMode << "\",\n"
+              << "  \"intensity_palette\": \"" << (options.intensityGray?"gray":"bgyr") << "\",\n"
+              << "  \"intensity_auto_range\": " << (options.intensityAuto?"true":"false") << ",\n"
+              << "  \"intensity_display_min\": " << lidarStats.intensityRange.low << ",\n"
+              << "  \"intensity_display_max\": " << lidarStats.intensityRange.high << ",\n"
+              << "  \"intensity_valid_points\": " << lidarStats.intensityRange.valid << ",\n"
+              << "  \"spatial_bundle_enabled\": " << (options.spatialBundle?"true":"false") << ",\n"
+              << "  \"spatial_bundle_accepted\": " << (spatialReport.accepted?"true":"false") << ",\n"
+              << "  \"lidar_color_near\": " << options.lidarColorNear << ",\n"
+              << "  \"lidar_color_far\": " << options.lidarColorFar << ",\n"
               << "  \"export_normals\": " << (options.exportNormals ? "true" : "false") << ",\n"
               << "  \"normal_radius_m\": " << options.normalRadius << ",\n"
               << "  \"isolation_applied\": "
@@ -6294,13 +8198,19 @@ int main(int argc, char** argv) {
               << "  \"denoise_tile_size_m\": " << options.denoiseTileSize << ",\n"
               << "  \"denoise_halo_m\": " << options.denoiseHalo << ",\n"
               << "  \"denoise_mean_k\": " << options.denoiseMeanK << ",\n"
+              << "  \"denoise_std\": " << options.denoiseStd << ",\n"
+              << "  \"lidar_denoise_mean_k\": " << options.lidarDenoiseMeanK << ",\n"
+              << "  \"lidar_denoise_std\": " << options.lidarDenoiseStd << ",\n"
               << "  \"denoise_mode\": \"bounded_memory_spatial_streaming\"\n}\n";
         statsFile.commit();
+        if (options.exportRgbKeyframes) {
+            exportContributingRgbImages(options.output.parent_path(), dataset.rgb(), rgbStats);
+        }
         lidarFusion.cleanup();
         rgbFusion.cleanup();
         fs::remove_all(scratch);
-        std::cout << "wrote " << options.output << "\n"
-                  << "wrote " << lidarOutput << "\n"
+        if (!options.lidarOnly) std::cout << "wrote " << options.output << "\n";
+        std::cout << "wrote " << lidarOutput << "\n"
                   << "colored points=" << totalColored << '\n';
         return 0;
     } catch (const std::exception& error) {

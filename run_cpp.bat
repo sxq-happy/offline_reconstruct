@@ -11,6 +11,8 @@ rem accidentally resolve below the output directory.
 set "SCRIPT_DIR=%~dp0"
 if "%~1"=="" (
   echo usage: run_cpp.bat CAPTURE_DIR [output.ply] [extra options]
+  echo camera extrinsics: current calibration by default
+  echo add --capture-camera-extrinsics to use a capture's original calibration
   echo live preview opens automatically; add --no-preview to disable it
   exit /b 2
 )
@@ -23,11 +25,13 @@ if not exist "%EXE%" (
 set "PATH=D:\desk_file\point\tools\cpp_env\Library\bin;%PATH%"
 set "CAPTURE=%~1"
 set "SHOW_PREVIEW=1"
+set "CAMERA_EXTRINSICS_ARGS=--current-camera-extrinsics"
 set "HAS_OUTPUT=0"
 set "PREVIEW_DIR="
+set "SECOND_ARG=%~2"
 if "%~2"=="" (
   set "OUTPUT=%~dp1reconstruction\rgb_registered.ply"
-) else if /I "%~2:~0,2%"=="--" (
+) else if "!SECOND_ARG:~0,2!"=="--" (
   rem The output path is optional; a leading -- means the second argument
   rem is already an algorithm option.
   set "OUTPUT=%~dp1reconstruction\rgb_registered.ply"
@@ -44,6 +48,11 @@ set "EXTRA="
 :collect_options
 if "%~1"=="" goto run_reconstruct
 if /I "%~1"=="--no-preview" set "SHOW_PREVIEW=0"
+rem Explicit selections replace the default rather than adding a conflicting
+rem second calibration source to the C++ command line.
+if /I "%~1"=="--current-camera-extrinsics" set "CAMERA_EXTRINSICS_ARGS="
+if /I "%~1"=="--capture-camera-extrinsics" set "CAMERA_EXTRINSICS_ARGS="
+if /I "%~1"=="--camera-extrinsics" set "CAMERA_EXTRINSICS_ARGS="
 if /I "%~1"=="--preview-dir" goto collect_preview_dir
 set "EXTRA=%EXTRA% "%~1""
 shift /1
@@ -111,5 +120,5 @@ if "%SHOW_PREVIEW%"=="1" (
     "Start-Process -FilePath $env:VIEWER_LAUNCH_EXE -WorkingDirectory $env:VIEWER_WORKDIR -ArgumentList @($env:VIEWER_SCRIPT,$env:VIEWER_PREVIEW_DIR)" >nul 2>&1
   if errorlevel 1 echo Warning: preview could not be started; reconstruction will continue once.
 )
-"%EXE%" "%CAPTURE%" --output "%OUTPUT%" --preview-dir "%PREVIEW_DIR%"%EXTRA%
+"%EXE%" "%CAPTURE%" --output "%OUTPUT%" --preview-dir "%PREVIEW_DIR%" %CAMERA_EXTRINSICS_ARGS%%EXTRA%
 exit /b %ERRORLEVEL%

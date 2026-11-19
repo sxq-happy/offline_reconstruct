@@ -1,0 +1,100 @@
+/**:
+  ros__parameters:
+    common:
+      img_topic: "/camera/camera/color/image_raw"
+      lid_topic: "/livox/lidar"
+      imu_topic: "/livox/imu"
+      img_en: 1
+      lidar_en: 1
+      # LiDAR and IMU are emitted by the same MID360 clock. Integer-second
+      # rounding can corrupt IMU integration when processing lags.
+      ros_driver_bug_fix: false
+
+    extrin_calib:
+      extrinsic_T: [0.04165, 0.02326, -0.0284]
+      extrinsic_R: [1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0]
+      Rcl: [-0.043728, -0.998980, -0.011323, 0.387579, -0.006517, -0.921814, 0.920799, -0.044697, 0.387468]
+      Pcl: [0.035215, -0.062104, -0.006656]
+
+    time_offset: 
+      imu_time_offset: 0.0
+      # time_sync05 feature/IMU fit: add 40 ms to the RGB header timestamp.
+      # Fixed center-frame compensation; D435 row readout is not corrected here.
+      img_time_offset: 0.040
+      exposure_time_init: 0.0
+
+    preprocess:
+      # Keep every raw point for output. Only the registration cloud is
+      # downsampled; dense_map_en/filter_size_pcd output remains high density.
+      point_filter_num: 1
+      filter_size_surf: 0.15
+      lidar_type: 1 # Livox CustomMsg with per-point timing and laser line
+      scan_line: 4
+      blind: 0.8
+
+    vio:
+      max_iterations: 5
+      outlier_threshold: 500 # 78 100 156 #100 200 500 700 infinite
+      img_point_cov: 100 # 100 1000 
+      patch_size: 8
+      patch_pyrimid_level: 4
+      normal_en: true
+      raycast_en: true
+      inverse_composition_en: false
+      exposure_estimate_en: true
+      inv_expo_cov: 0.1
+
+    imu:
+      imu_en: true
+      # MID360 IMU is 200 Hz: 2000 samples are about ten stationary seconds.
+      # The mapper must remain still during this startup window so the mean
+      # gyro measurement becomes the run-specific zero-bias estimate.
+      imu_int_frame: 2000
+      acc_cov: 0.5 # 0.2
+      gyr_cov: 0.3 # 0.5
+      b_acc_cov: 0.0001 # 0.1
+      b_gyr_cov: 0.0001 # 0.1
+
+    lio:
+      max_iterations: 5
+      dept_err: 0.02
+      beam_err: 0.05
+      min_eigen_value: 0.0025 # 0.005
+      voxel_size: 0.5
+      max_layer: 2
+      max_points_num: 50
+      layer_init_num: [5, 5, 5, 5, 5]
+
+    local_map:
+      map_sliding_en: true
+      half_map_size: 100
+      sliding_thresh: 8.0
+
+    uav:
+      imu_rate_odom: false
+      gravity_align_en: true
+
+    publish:
+      dense_map_en: true
+      pub_effect_point_en: false 
+      pub_plane_en: false
+      # Publish the live visual cloud at 5 Hz to avoid stealing mapper CPU.
+      pub_scan_num: 2
+      blind_rgb_points: 0.0
+
+    evo:
+      seq_name: "CBD_Building_01"
+      pose_output_en: false
+
+    pcd_save:
+      pcd_save_en: true
+      colmap_output_en: false # need to set interval = -1
+      filter_size_pcd: 0.01
+      # Flush one verified chunk every 10 scans.  All chunks are merged on
+      # stop; this avoids doing a filesystem transaction on every RGB frame.
+      interval: 10
+      # write bounded-size chunks during mapping; the UI removes them after
+      # the verified final point cloud has been created.
+      # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.

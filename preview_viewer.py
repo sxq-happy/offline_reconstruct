@@ -631,7 +631,7 @@ class CommercialWindow(QtWidgets.QWidget):
         legend_title = QtWidgets.QLabel("\u663e\u793a\u56fe\u4f8b")
         legend_title.setObjectName("metricTitle")
         legend_layout.addWidget(legend_title)
-        legend_layout.addWidget(self._legend_row("#f0a83c", "\u70b9\u4e91  \u6df1\u5ea6\u4f2a\u5f69\u8272"))
+        legend_layout.addWidget(self._legend_row("#5dccde", "\u70b9\u4e91  \u51e0\u4f55\u9884\u89c8"))
         legend_layout.addWidget(self._legend_row("#ff9e2c", "\u6a59\u7ebf  \u914d\u51c6\u8f68\u8ff9"))
         legend_layout.addWidget(self._legend_row("#7bf0bd", "\u7eff\u70b9  \u8d77\u70b9 / \u5f53\u524d\u70b9"))
         side.addWidget(legend)
