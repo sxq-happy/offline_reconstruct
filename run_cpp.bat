@@ -11,7 +11,7 @@ rem accidentally resolve below the output directory.
 set "SCRIPT_DIR=%~dp0"
 if "%~1"=="" (
   echo usage: run_cpp.bat CAPTURE_DIR [output.ply] [extra options]
-  echo camera extrinsics: current calibration by default
+  echo raw captures use the workstation calibration bundle by default
   echo add --capture-camera-extrinsics to use a capture's original calibration
   echo live preview opens automatically; add --no-preview to disable it
   exit /b 2

@@ -109,21 +109,21 @@ bool search(const Frame& target,const CameraModel& model,const std::array<Eigen:
         }
         return correlation(reference,values);
     };
-    double scores[11][11],best=-2;int bx=0,by=0;
-    for(int y=-5;y<=5;++y)for(int x=-5;x<=5;++x) {
-        const double s=score(x,y);scores[y+5][x+5]=s;
+    double scores[17][17],best=-2;int bx=0,by=0;
+    for(int y=-8;y<=8;++y)for(int x=-8;x<=8;++x) {
+        const double s=score(x,y);scores[y+8][x+8]=s;
         if(s>best){best=s;bx=x;by=y;}
     }
-    if(best<.92||std::abs(bx)==5||std::abs(by)==5){++report.patchRejected;return false;}
+    if(best<.86||std::abs(bx)==8||std::abs(by)==8){++report.patchRejected;return false;}
     double second=-2;
     // Compare competing peaks, not the shoulder of the same smooth peak.
     // A broad shoulder is checked by the Hessian below; treating it as a
     // separate match rejects normal subpixel correspondences.
-    for(int y=-4;y<=4;++y)for(int x=-4;x<=4;++x) {
+    for(int y=-7;y<=7;++y)for(int x=-7;x<=7;++x) {
         if((x-bx)*(x-bx)+(y-by)*(y-by)<=4)continue;
-        const double s=scores[y+5][x+5];bool peak=true;
+        const double s=scores[y+8][x+8];bool peak=true;
         for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)
-            if((dx||dy)&&scores[y+dy+5][x+dx+5]>s)peak=false;
+            if((dx||dy)&&scores[y+dy+8][x+dx+8]>s)peak=false;
         if(peak)second=std::max(second,s);
     }
     if(best-second<.025){++report.ambiguous;return false;}
@@ -155,7 +155,7 @@ bool search(const Frame& target,const CameraModel& model,const std::array<Eigen:
         if(score(x+update.x(),y+update.y())<centre)break;
         shift+=update;if(update.norm()<.005)break;
     }
-    if(shift.cwiseAbs().maxCoeff()>=4.8)return false;
+    if(shift.cwiseAbs().maxCoeff()>=7.8)return false;
     match=pixels[12]+shift;return true;
 }
 std::uint64_t hash(const Eigen::Vector3d& p) {
@@ -270,7 +270,7 @@ struct TransferCost {
 };
 struct Prior {
     template<typename T>bool operator()(const T* p,T* r)const {
-        for(int i=0;i<3;++i){r[i]=p[i]/T(.00436332313);r[i+3]=p[i+3]/T(.010);}return true;
+        for(int i=0;i<3;++i){r[i]=p[i]/T(.0174532925);r[i+3]=p[i+3]/T(.030);}return true;
     }
 };
 #endif
@@ -335,11 +335,11 @@ GeometryReport refineGeometry(std::vector<Frame>& frames,const std::vector<Eigen
     }
     report.matches=int(matches.size());
     for(const auto& m:matches){if(m.partition==0)++report.training;else if(m.partition==1)++report.tuning;else ++report.validation;}
-    if(report.training<80||report.tuning<25||report.validation<25){report.reason="insufficient_verified_matches";return report;}
+    if(report.training<40||report.tuning<12||report.validation<12){report.reason="insufficient_verified_matches";return report;}
     std::vector<Pose> states(frames.size());const auto original=states;
     const auto tuneBefore=measure(matches,frames,states,model,1);
     std::vector<bool> eligible(frames.size());
-    for(std::size_t i=0;i<frames.size();++i)eligible[i]=counts[i]>=16&&cells[i].size()>=6&&tuneBefore.count[i]>=8;
+    for(std::size_t i=0;i<frames.size();++i)eligible[i]=counts[i]>=8&&cells[i].size()>=4&&tuneBefore.count[i]>=4;
     report.eligibleFrames=int(std::count(eligible.begin(),eligible.end(),true));
     report.frameTraining=counts;report.frameTuning=tuneBefore.count;
     if(report.eligibleFrames==0){report.reason="insufficient_distributed_matches";return report;}
@@ -360,7 +360,7 @@ GeometryReport refineGeometry(std::vector<Frame>& frames,const std::vector<Eigen
     report.optimizedMatches=int(affected.size());
     const auto affectedTuneBefore=measure(affected,frames,states,model,1);
     report.tuningBefore=affectedTuneBefore.mean;
-    if(std::accumulate(affectedTuneBefore.count.begin(),affectedTuneBefore.count.end(),0)<50) {
+    if(std::accumulate(affectedTuneBefore.count.begin(),affectedTuneBefore.count.end(),0)<20) {
         report.reason="insufficient_affected_tuning";return report;
     }
     ceres::Problem problem;

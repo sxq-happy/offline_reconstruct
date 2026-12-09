@@ -326,14 +326,22 @@ int main(int argc, char** argv) {
                      visibilityOptions,visibilityRoot,visibilityCache,visibilityStats);
     require(visibilityStats.afterSurface==2 && visibilityStats.mapReprojectionUnseen==1 &&
             visibilityStats.sourceImagePoints[1]==2,"final-map colour pass retained a hidden background point");
-    // The user-requested default is plain projection with the original RGB.
-    // Its opt-in visibility counterpart above must remain independently usable.
+    // Default path uses ranked single-view MRF patch selection with occlusion checking,
+    // photometric/geometric refinement, exposure correction, color harmonization,
+    // and 3D Laplacian seam-leveling (no multi-view pixel blurring).
+    Options defaultOptions;
+    require(!defaultOptions.rgbDirectColor && defaultOptions.rgbOcclusionCheck &&
+            defaultOptions.rgbPhotometricRefinement && defaultOptions.rgbGeometricRefinement &&
+            defaultOptions.rgbExposureCorrection && defaultOptions.rgbColorHarmonization &&
+            defaultOptions.rgbPatchConsistency && defaultOptions.rgbSeamLeveling &&
+            !defaultOptions.rgbMultiViewBlend && !defaultOptions.rgbKeyframes,
+            "default RGB path should enable occlusion check, refinement, MRF patch consistency and seam leveling");
+    // The explicit direct-projection mode (--rgb-direct-color) must remain independently usable.
     Options directOptions; directOptions.output=visibilityRoot/"direct.ply";
     directOptions.rgbFromLidarGeometry=false;directOptions.minImageSharpness=0;
-    require(directOptions.rgbDirectColor && !directOptions.rgbOcclusionCheck &&
-            !directOptions.rgbPhotometricRefinement && !directOptions.rgbGeometricRefinement &&
-            !directOptions.rgbExposureCorrection && !directOptions.rgbKeyframes,
-            "default RGB path still enables extra filtering or camera/colour adjustment");
+    directOptions.rgbDirectColor=true;directOptions.rgbOcclusionCheck=false;
+    directOptions.rgbPhotometricRefinement=false;directOptions.rgbGeometricRefinement=false;
+    directOptions.rgbExposureCorrection=false;
     auto directPoint=behind;directPoint.sourceImage=2;
     DiskVoxelFusion::writeStandaloneChunk(rgbChunk,{directPoint,throughHole,foreground});
     QImage green(640,480,QImage::Format_RGB888);green.fill(QColor(15,210,60));
@@ -358,7 +366,39 @@ int main(int argc, char** argv) {
             "direct projection changed XYZ or failed to copy original photograph RGB");
     require(!fs::exists(visibilityRoot/"visibility_1.bin") && !fs::exists(visibilityRoot/"visibility_2.bin"),
             "disabled visibility path still created depth buffers");
+    ScanMeta pairedScan;
+    pairedScan.image=photo;
+    ImuPreintegrator emptyImu({}, Vec3d::Zero());
+    std::vector<WeightedPoint> lidarObservations, rgbObservations;
+    int projected=0;
+    motionCompensatedGeometry({{0,0,2},{2,0,2}}, Mat4f::Identity(), 100000000,
+                              pairedScan, emptyImu, visibilityCalibration, directOptions,
+                              visibilityCache, projected, &rgbObservations, &lidarObservations,
+                              nullptr, false, Vec3f::Zero(), nullptr, nullptr, nullptr, 7);
+    require(projected==1 && lidarObservations.size()==2 &&
+            lidarObservations[0].sourceImage==7 && lidarObservations[1].sourceImage==0,
+            "the scanned geometry outside the paired image inherited its photo ID");
+
+    // An early distant image and a later nearby image both project the point.
+    // An unpaired point must use the latter even when it is considered second.
+    AcceptedScan moving=stationary;
+    moving.lioMotion.back().world_from_imu_translation=Vec3d(0,0,2);
+    const RgbPoseTimeline movingTimeline({moving},visibilityCalibration);
+    auto farMeta=meta; farMeta.alignedReceiveNs=begin;
+    auto nearMeta=greenMeta; nearMeta.alignedReceiveNs=end;
+    DiskVoxelFusion::writeStandaloneChunk(rgbChunk,{throughHole});
+    colourTiles.front().count=1;
+    directOptions.output=visibilityRoot/"fallback.ply";
+    StreamingProductStats fallbackStats;
+    reprojectFinalRgb(visibilityTiles,colourTiles,{farMeta,nearMeta},directUsage,movingTimeline,
+                      visibilityCalibration,directOptions,visibilityRoot,visibilityCache,fallbackStats);
+    require(fallbackStats.afterSurface==1 && fallbackStats.sourceImagePoints[2]==1,
+            "the earliest projecting image displaced a better fallback viewpoint");
+    const ImageProjection centered{320,240,4};
+    require(directRgbFallbackScore(centered, visibilityCalibration, Vec3f(0,0,1), Vec3f(0,0,-1)) < 0,
+            "direct colour fallback accepted the reverse side of an observed surface");
     DiskVoxelFusion::writeStandaloneChunk(rgbChunk,{behind,throughHole,foreground});
+    colourTiles.front().count=3;
     auto geometryA=behind;geometryA.sourceImage=9;
     auto geometryB=behind;geometryB.sourceImage=2;
     auto geometryC=behind;geometryC.sourceImage=0;

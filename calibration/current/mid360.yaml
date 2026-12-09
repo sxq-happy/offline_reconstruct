@@ -15,14 +15,13 @@
       extrinsic_R: [1.0, 0.0, 0.0,
                     0.0, 1.0, 0.0,
                     0.0, 0.0, 1.0]
-      Rcl: [-0.043728, -0.998980, -0.011323, 0.387579, -0.006517, -0.921814, 0.920799, -0.044697, 0.387468]
+      Rcl: [0.003201476063, -0.999962175841, 0.008168408657, 0.411876129026, -0.006124827742, -0.911219817026, 0.911234449807, 0.006282266333, 0.411840301706]
       Pcl: [0.035215, -0.062104, -0.006656]
 
     time_offset: 
       imu_time_offset: 0.0
-      # time_sync05 feature/IMU fit: add 40 ms to the RGB header timestamp.
-      # Fixed center-frame compensation; D435 row readout is not corrected here.
-      img_time_offset: 0.040
+      # Multi-view wall/rotating-frame NCC & edge alignment: +12 ms header offset.
+      img_time_offset: 0.012
       exposure_time_init: 0.0
 
     preprocess:

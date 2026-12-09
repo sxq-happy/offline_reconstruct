@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -69,6 +70,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -192,20 +194,27 @@ struct Options {
     // always retained and receives LiDAR depth colour when an image is
     // rejected, so a blurred exposure cannot damage the map.
     double minImageSharpness = 12.0;
-    std::size_t imageCacheSize = 6;
+    std::size_t imageCacheSize = 128;
     bool rgbKeyframes = false;
     bool rgbBestColor = true;
     bool rgbSurfaceFusion = true;
     bool rgbMapReprojection = true;
     bool rgbFromLidarGeometry = true;
     bool rgbCoverageSelection = true;
-    // Direct projection is the normal export path. Additional camera/colour
-    // adjustment and visibility filtering are explicitly opt-in diagnostics.
-    bool rgbDirectColor = true;
-    bool rgbOcclusionCheck = false;
-    bool rgbPhotometricRefinement = false;
-    bool rgbGeometricRefinement = false;
-    bool rgbExposureCorrection = false;
+    // Ranked multi-view projection with occlusion checking, exposure/pose
+    // refinement, and local patch camera consistency is the default export
+    // path. Direct per-scan pairing remains available via --rgb-direct-color.
+    bool rgbDirectColor = false;
+    bool rgbOcclusionCheck = true;
+    bool rgbPhotometricRefinement = true;
+    bool rgbGeometricRefinement = true;
+    bool rgbExposureCorrection = true;
+    bool rgbColorHarmonization = true;
+    bool rgbMultiViewBlend = false;
+    bool rgbPatchConsistency = true;
+    bool rgbSeamLeveling = true;
+    double rgbPatchSize = 0.15;
+    fs::path recolorFrom;
     bool exportRgbKeyframes = false;
     double rgbKeyframeTranslation = 0.03;
     double rgbKeyframeRotationDeg = 1.5;
@@ -505,11 +514,18 @@ bool finiteVec3(const Vec3d& value) {
     return value.allFinite();
 }
 
-Calibration loadCalibration(const fs::path& root, const fs::path& cameraExtrinsics = {}) {
-    const fs::path cameraPath = root / "camera_pinhole.yaml";
-    const fs::path midPath = root / "mid360.yaml";
+fs::path captureConfigPath(const fs::path& root, const fs::path& fallback, const char* filename) {
+    const fs::path captured = root / filename;
+    if (fs::is_regular_file(captured) || fallback.empty()) return captured;
+    return fallback / filename;
+}
+
+Calibration loadCalibration(const fs::path& root, const fs::path& cameraExtrinsics = {},
+                            const fs::path& fallback = {}) {
+    const fs::path cameraPath = captureConfigPath(root, fallback, "camera_pinhole.yaml");
+    const fs::path midPath = captureConfigPath(root, fallback, "mid360.yaml");
     if (!fs::is_regular_file(midPath)) {
-        throw std::runtime_error("long capture is missing mid360.yaml");
+        throw std::runtime_error("mid360.yaml is missing; use run_cpp.bat with the workstation calibration for raw captures");
     }
     const bool hasCameraCalibration = fs::is_regular_file(cameraPath);
     const std::string camera = hasCameraCalibration ? readText(cameraPath) : std::string{};
@@ -3022,19 +3038,42 @@ bool isVisibleInImage(const ImageProjection& projection, const std::vector<float
                       int width, int height) {
     const int x = std::clamp(static_cast<int>(std::lround(projection.u)), 0, width - 1);
     const int y = std::clamp(static_cast<int>(std::lround(projection.v)), 0, height - 1);
-    float nearest = std::numeric_limits<float>::infinity();
+    float nearest1 = std::numeric_limits<float>::infinity();
     for (int dy = -1; dy <= 1; ++dy) {
         const int py = y + dy;
         if (py < 0 || py >= height) continue;
         for (int dx = -1; dx <= 1; ++dx) {
             const int px = x + dx;
             if (px < 0 || px >= width) continue;
-            nearest = std::min(nearest, zBuffer[static_cast<std::size_t>(py * width + px)]);
+            nearest1 = std::min(nearest1, zBuffer[static_cast<std::size_t>(py * width + px)]);
         }
     }
-    // The tolerance absorbs calibration and pixel quantization error, while
-    // still rejecting background points behind a foreground surface.
-    return std::isfinite(nearest) && projection.depth <= nearest + std::max(0.06, projection.depth * 0.015);
+    // Tight tolerance on immediate 3x3 neighborhood absorbs pixel quantization while
+    // rejecting background points directly behind a foreground surface.
+    if (!std::isfinite(nearest1) ||
+        projection.depth > nearest1 + std::max(0.06, projection.depth * 0.015)) {
+        return false;
+    }
+    // Foreground depth-discontinuity silhouette guard (5 px circular radius):
+    // rejects background wall/floor points that fall within 5 px of a closer foreground
+    // object's silhouette (e.g. equipment, display stands, flagpoles, drone arms) so
+    // residual pose/calibration jitter or sparse LiDAR gaps on the foreground object
+    // cannot bleed foreground equipment colors onto the wall or floor.
+    // Foreground points themselves are unaffected because neighbors are farther, not closer.
+    const float silThresh = static_cast<float>(projection.depth - std::max(0.20, projection.depth * 0.05));
+    constexpr int silRad = 5;
+    for (int dy = -silRad; dy <= silRad; ++dy) {
+        const int py = y + dy;
+        if (py < 0 || py >= height) continue;
+        const std::size_t rowOff = static_cast<std::size_t>(py * width);
+        for (int dx = -silRad; dx <= silRad; ++dx) {
+            if (dx * dx + dy * dy > 26 || (std::abs(dx) <= 1 && std::abs(dy) <= 1)) continue;
+            const int px = x + dx;
+            if (px < 0 || px >= width) continue;
+            if (zBuffer[rowOff + static_cast<std::size_t>(px)] < silThresh) return false;
+        }
+    }
+    return true;
 }
 
 std::array<float, 3> depthPseudoColor(float rangeMeters, double nearMeters, double farMeters,
@@ -3148,7 +3187,8 @@ std::vector<WeightedPoint> motionCompensatedGeometry(const std::vector<LidarPoin
                                                       const Vec3f& translationDeskewLocal,
                                                       const std::vector<offline_lio::MotionKnot>* lioMotion = nullptr,
                                                       const offline_lio::Config* lioConfig = nullptr,
-                                                      const RgbPoseTimeline* rgbTimeline = nullptr) {
+                                                      const RgbPoseTimeline* rgbTimeline = nullptr,
+                                                      std::uint32_t pairedImage = 0) {
     projected = 0;
     QImage image;
     if (imageRejectedForBlur) *imageRejectedForBlur = false;
@@ -3266,6 +3306,9 @@ std::vector<WeightedPoint> motionCompensatedGeometry(const std::vector<LidarPoin
         if (lidarOnly) {
             lidarOnly->push_back({world.x(), world.y(), world.z(), fallback[0], fallback[1], fallback[2], 1});
             lidarOnly->back().intensity = point.reflectivity;
+            // A scan can contain points well outside the paired camera's view.
+            // Only the individual points that passed projection carry its ID.
+            if (hasColor) lidarOnly->back().sourceImage = pairedImage;
             if (options.surfaceFusion) {
                 auto& observation = lidarOnly->back();
                 const Vec3f towardSensor = startPose.block<3, 1>(0, 3) - world;
@@ -4194,29 +4237,73 @@ struct MapRgbCamera {
     ImageQuality quality;
     double gain{1.0};
     double bias{};
+    std::array<double, 3> colorGain{1.0, 1.0, 1.0};
+    std::array<double, 3> colorBias{0.0, 0.0, 0.0};
+    double vignette1{0.0};
+    double vignette2{0.0};
 };
 
-double mapRgbViewScore(const MapRgbCamera& camera, const ImageProjection& p,
-                       const Calibration& calibration) {
-    const double edge = std::min({p.u, p.v, calibration.imageWidth - 1.0 - p.u,
-                                  calibration.imageHeight - 1.0 - p.v});
-    return std::log1p(camera.sharpness) * camera.motionWeight *
-        camera.quality.weight(p.u, p.v, calibration.imageWidth, calibration.imageHeight,
-                              camera.sharpness) *
-        std::clamp(edge / 40.0, .05, 1.0) / (1 + p.depth * p.depth / 100.0);
+inline double mapRgbVignetteScale(const MapRgbCamera& camera, const ImageProjection& p,
+                                  const Calibration& calibration) {
+    if (camera.vignette1 == 0.0 && camera.vignette2 == 0.0) return 1.0;
+    const double du = p.u - calibration.cx;
+    const double dv = p.v - calibration.cy;
+    const double rmax2 = std::max(1.0, calibration.cx * calibration.cx + calibration.cy * calibration.cy);
+    const double r2 = std::min(1.5, (du * du + dv * dv) / rmax2);
+    return std::clamp(std::exp(camera.vignette1 * r2 + camera.vignette2 * r2 * r2), 0.78, 1.45);
 }
 
-std::vector<float> mapDepthBuffer(const std::vector<WeightedPoint>& points,
-                                  const MapRgbCamera& camera, const Calibration& calibration) {
+double mapRgbViewScore(const MapRgbCamera& camera, const ImageProjection& p,
+                       const Calibration& calibration, double alignment = 1.0) {
+    const double edge = std::min({p.u, p.v, calibration.imageWidth - 1.0 - p.u,
+                                  calibration.imageHeight - 1.0 - p.v});
+    const double edgeWeight = (edge < 14.0)
+        ? 0.004 * std::clamp(edge / 14.0, 0.05, 1.0)
+        : std::clamp((edge - 10.0) / 50.0, 0.05, 1.0);
+    const double angleWeight = std::pow(std::clamp(alignment, 0.0, 1.0), 1.5);
+    // Saturate global sharpness above 100 so high-contrast windows/clutter elsewhere
+    // in a frame cannot outrank a genuinely sharp close-up wall view.
+    const double sharpWeight = std::log1p(std::min(std::max(0.0, camera.sharpness), 100.0));
+    return angleWeight * sharpWeight * camera.motionWeight *
+        camera.quality.weight(p.u, p.v, calibration.imageWidth, calibration.imageHeight,
+                              camera.sharpness) *
+        edgeWeight / (1.0 + p.depth * p.depth / 12.0);
+}
+
+double directRgbFallbackScore(const ImageProjection& projection, const Calibration& calibration,
+                              const Vec3f& towardCamera, const Vec3f& observationView) {
+    const double range = towardCamera.norm();
+    if (!(range > 0.0)) return -1.0;
+    const double viewNorm = observationView.norm();
+    double directionWeight = 1.0;
+    if (viewNorm > 0.2) {
+        const double alignment = towardCamera.dot(observationView) / (range * viewNorm);
+        if (alignment <= 0.0) return -1.0;
+        directionWeight = std::min(alignment, 1.0);
+    }
+    const double edge = std::min({projection.u, projection.v, calibration.imageWidth - 1.0 - projection.u,
+                                  calibration.imageHeight - 1.0 - projection.v});
+    return directionWeight * std::clamp(edge / 40.0, 0.05, 1.0) / (1.0 + range * range);
+}
+
+void accumulateMapDepthBuffer(const std::vector<WeightedPoint>& points,
+                              const MapRgbCamera& camera, const Calibration& calibration,
+                              std::vector<float>& depths) {
     QImage dimensions(calibration.imageWidth, calibration.imageHeight, QImage::Format_RGB888);
-    std::vector<float> depths(static_cast<std::size_t>(dimensions.width()*dimensions.height()),
-                              std::numeric_limits<float>::infinity());
+    const std::size_t expectedSize = static_cast<std::size_t>(dimensions.width() * dimensions.height());
+    if (depths.size() != expectedSize) {
+        depths.assign(expectedSize, std::numeric_limits<float>::infinity());
+    }
     for (const auto& point : points) {
         const Vec3f local=(camera.lidarFromWorld*Eigen::Vector4f(point.x,point.y,point.z,1)).head<3>();
         ImageProjection p;
         if (!projectToImage(dimensions,local,calibration,p)) continue;
         const int x=static_cast<int>(std::lround(p.u)),y=static_cast<int>(std::lround(p.v));
-        for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) {
+        // Distance-adaptive foreground splat radius closes inter-point Z-buffer holes on
+        // close-up equipment/stands/flagpoles without over-dilating distant backgrounds.
+        const int rad = std::clamp(static_cast<int>(std::ceil(0.012 * calibration.fx / std::max(0.4, p.depth))), 1, 3);
+        for(int dy=-rad;dy<=rad;++dy) for(int dx=-rad;dx<=rad;++dx) {
+            if (rad > 1 && dx * dx + dy * dy > rad * rad + 1) continue;
             const int px=x+dx,py=y+dy;
             if(px>=0 && px<dimensions.width() && py>=0 && py<dimensions.height()) {
                 auto& depth=depths[static_cast<std::size_t>(py*dimensions.width()+px)];
@@ -4224,6 +4311,12 @@ std::vector<float> mapDepthBuffer(const std::vector<WeightedPoint>& points,
             }
         }
     }
+}
+
+std::vector<float> mapDepthBuffer(const std::vector<WeightedPoint>& points,
+                                  const MapRgbCamera& camera, const Calibration& calibration) {
+    std::vector<float> depths;
+    accumulateMapDepthBuffer(points, camera, calibration, depths);
     return depths;
 }
 
@@ -4283,7 +4376,7 @@ std::vector<MapRgbCamera> selectMapRgbCameras(
             timeline.poseAt(image.alignedReceiveNs + 10000000LL, after)) {
             const double speed = Eigen::AngleAxisd(before.block<3,3>(0,0).transpose() *
                                                    after.block<3,3>(0,0)).angle() / .02;
-            camera.motionWeight = 1.0 / (1.0 + 4.0 * speed * speed);
+            camera.motionWeight = 1.0 / (1.0 + 25.0 * speed * speed);
         }
         candidates.push_back(std::move(camera)); previouslyUsed.push_back(used);
     }
@@ -4355,23 +4448,65 @@ void buildMapRgbDepths(const std::vector<DiskVoxelFusion::SpatialChunk>& tiles,
     // Clear only files assigned to this call; old-pose depths must never be
     // merged into a new-pose buffer after photometric adjustment.
     for(const auto& camera:cameras)fs::remove(camera.depth);
-    for(std::size_t tileId=0;tileId<tiles.size();++tileId) {
-        const auto& tile=tiles[tileId];const auto points=DiskVoxelFusion::readChunk(tile.path);
-        for(const auto& camera:cameras) {
-            if(!rgbCameraSeesTile(camera,tile.key,options.denoiseTileSize,calibration))continue;
-            auto depths=mapDepthBuffer(points,camera,calibration);
-            if(fs::exists(camera.depth)) {
-                std::ifstream previous(camera.depth,std::ios::binary);std::vector<float> old(depths.size());
-                previous.read(reinterpret_cast<char*>(old.data()),static_cast<std::streamsize>(old.size()*sizeof(float)));
-                if(!previous)throw std::runtime_error("incomplete accumulated visibility buffer");
-                for(std::size_t j=0;j<depths.size();++j)depths[j]=std::min(depths[j],old[j]);
+    if (cameras.empty() || tiles.empty()) return;
+    const std::size_t pixels = static_cast<std::size_t>(calibration.imageWidth) * calibration.imageHeight;
+    const std::size_t bytesPerBuffer = std::max<std::size_t>(1, pixels * sizeof(float));
+    const std::size_t batchSize = std::max<std::size_t>(16, std::min<std::size_t>(cameras.size(), (512ULL * 1024ULL * 1024ULL) / bytesPerBuffer));
+    const unsigned int hwThreads = std::thread::hardware_concurrency();
+    const std::size_t numWorkers = std::max<std::size_t>(1, std::min<std::size_t>(8, hwThreads ? hwThreads : 4));
+
+    for (std::size_t batchBegin = 0; batchBegin < cameras.size(); batchBegin += batchSize) {
+        const std::size_t batchEnd = std::min(batchBegin + batchSize, cameras.size());
+        const std::size_t count = batchEnd - batchBegin;
+        std::vector<std::vector<float>> buffers(count);
+        std::vector<bool> hasAny(count, false);
+        for (std::size_t tileId = 0; tileId < tiles.size(); ++tileId) {
+            const auto& tile = tiles[tileId];
+            std::vector<std::size_t> visible;
+            for (std::size_t local = 0; local < count; ++local) {
+                if (rgbCameraSeesTile(cameras[batchBegin + local], tile.key, options.denoiseTileSize, calibration)) {
+                    visible.push_back(local);
+                    if (buffers[local].empty()) {
+                        buffers[local].assign(pixels, std::numeric_limits<float>::infinity());
+                    }
+                    hasAny[local] = true;
+                }
             }
-            std::ofstream output(camera.depth,std::ios::binary|std::ios::trunc);
-            output.write(reinterpret_cast<const char*>(depths.data()),static_cast<std::streamsize>(depths.size()*sizeof(float)));
-            if(!output)throw std::runtime_error("cannot save accumulated visibility buffer");
+            if (visible.empty()) continue;
+            const auto points = DiskVoxelFusion::readChunk(tile.path);
+            const std::size_t workers = std::min(numWorkers, visible.size());
+            if (workers <= 1) {
+                for (const std::size_t local : visible) {
+                    accumulateMapDepthBuffer(points, cameras[batchBegin + local], calibration, buffers[local]);
+                }
+            } else {
+                std::atomic<std::size_t> nextIdx{0};
+                std::vector<std::thread> threads;
+                threads.reserve(workers);
+                for (std::size_t w = 0; w < workers; ++w) {
+                    threads.emplace_back([&]() {
+                        for (;;) {
+                            const std::size_t idx = nextIdx.fetch_add(1);
+                            if (idx >= visible.size()) break;
+                            const std::size_t local = visible[idx];
+                            accumulateMapDepthBuffer(points, cameras[batchBegin + local], calibration, buffers[local]);
+                        }
+                    });
+                }
+                for (auto& t : threads) t.join();
+            }
+            if (tileId == 0 || (tileId + 1) % 50 == 0 || tileId + 1 == tiles.size()) {
+                std::cout << "map visibility batch " << batchBegin + 1 << '-' << batchEnd
+                          << " tile " << tileId + 1 << '/' << tiles.size() << std::endl;
+            }
         }
-        if(tileId==0||(tileId+1)%10==0||tileId+1==tiles.size())
-            std::cout<<"map visibility tile "<<tileId+1<<'/'<<tiles.size()<<std::endl;
+        for (std::size_t local = 0; local < count; ++local) {
+            if (!hasAny[local]) continue;
+            std::ofstream output(cameras[batchBegin + local].depth, std::ios::binary | std::ios::trunc);
+            output.write(reinterpret_cast<const char*>(buffers[local].data()),
+                         static_cast<std::streamsize>(buffers[local].size() * sizeof(float)));
+            if (!output) throw std::runtime_error("cannot save accumulated visibility buffer");
+        }
     }
 }
 
@@ -4380,15 +4515,309 @@ void refineMapRgbCameras(std::vector<MapRgbCamera>& cameras,
                          const Calibration& calibration,const Options& options,
                          ImageCache& cache,StreamingProductStats& stats);
 
-void reprojectFinalRgb(const std::vector<DiskVoxelFusion::SpatialChunk>& lidarTiles,
-                      const std::vector<DiskVoxelFusion::SpatialChunk>& rgbTiles,
-                      const std::vector<RgbMeta>& images,
-                      const std::unordered_map<std::string,std::pair<std::uint64_t,std::uint64_t>>& usage,
-                      const RgbPoseTimeline& timeline,const Calibration& calibration,
-                      const Options& options,const fs::path& scratch,
-                      ImageCache& cache,StreamingProductStats& stats) {
-    auto cameras = selectMapRgbCameras(lidarTiles, images, usage, timeline, calibration,
-                                       options, scratch, cache, stats);
+// Global per-channel (R, G, B) affine color harmonization across all overlapping
+// cameras. Compensates for camera auto-exposure (AE) and auto-white-balance (AWB)
+// drift across the entire trajectory without changing geometry or poses.
+void harmonizeMapRgbCameras(std::vector<MapRgbCamera>& cameras,
+                            const std::vector<DiskVoxelFusion::SpatialChunk>& tiles,
+                            const Calibration& calibration, const Options& options,
+                            ImageCache& cache) {
+    for (auto& c : cameras) {
+        c.colorGain = {c.gain, c.gain, c.gain};
+        c.colorBias = {c.bias, c.bias, c.bias};
+        c.vignette1 = 0.0;
+        c.vignette2 = 0.0;
+    }
+    if (cameras.size() < 2 || !options.rgbColorHarmonization) return;
+    std::uint64_t totalCount = 0;
+    for (const auto& tile : tiles) totalCount += tile.count;
+    if (totalCount == 0) return;
+    constexpr std::uint64_t maxSamples = 80000;
+    const std::uint64_t stride = std::max<std::uint64_t>(1, (totalCount + maxSamples - 1) / maxSamples);
+    std::vector<WeightedPoint> samples;
+    samples.reserve(static_cast<std::size_t>(std::min(totalCount, maxSamples)));
+    std::uint64_t ordinal = 0;
+    for (const auto& tile : tiles) {
+        const auto pts = DiskVoxelFusion::readChunk(tile.path);
+        for (const auto& p : pts) {
+            if ((ordinal++ % stride) == 0) samples.push_back(p);
+        }
+    }
+    struct ColorObs {
+        std::size_t cam{};
+        float rgb[3]{};
+        float r2{};
+        float weight{};
+    };
+    std::vector<std::vector<ColorObs>> pointObs(samples.size());
+    const int w = calibration.imageWidth, h = calibration.imageHeight;
+    const double rmax2 = std::max(1.0, calibration.cx * calibration.cx + calibration.cy * calibration.cy);
+    for (std::size_t camIdx = 0; camIdx < cameras.size(); ++camIdx) {
+        const auto& camera = cameras[camIdx];
+        QImage image; double sharpness = 0;
+        if (!cache.get(camera.image, image, sharpness) || image.width() != w || image.height() != h) continue;
+        std::vector<float> depths;
+        const bool hasDepth = options.rgbOcclusionCheck && fs::exists(camera.depth);
+        if (hasDepth) {
+            depths.resize(static_cast<std::size_t>(w) * h);
+            std::ifstream depthFile(camera.depth, std::ios::binary);
+            depthFile.read(reinterpret_cast<char*>(depths.data()),
+                           static_cast<std::streamsize>(depths.size() * sizeof(float)));
+            if (!depthFile) continue;
+        }
+        for (std::size_t ptIdx = 0; ptIdx < samples.size(); ++ptIdx) {
+            if (pointObs[ptIdx].size() >= 8) continue;
+            const auto& pt = samples[ptIdx];
+            const Vec3f world(pt.x, pt.y, pt.z);
+            const Vec3f toward = camera.position - world;
+            const Vec3f origView(pt.vx, pt.vy, pt.vz);
+            if (origView.norm() > 0.2f && toward.dot(origView) <= 0.0f) continue;
+            const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(pt.x, pt.y, pt.z, 1)).head<3>();
+            ImageProjection p;
+            if (!projectToImage(image, local, calibration, p)) continue;
+            if (p.u < 12.0 || p.v < 12.0 || p.u >= w - 12.0 || p.v >= h - 12.0) continue;
+            if (hasDepth && !isVisibleInImage(p, depths, w, h)) continue;
+            std::array<std::uint8_t, 3> rgb{};
+            if (!sampleRgbAt(image, p, rgb)) continue;
+            float c0 = static_cast<float>(std::clamp(camera.gain * rgb[0] + camera.bias, 0.0, 255.0));
+            float c1 = static_cast<float>(std::clamp(camera.gain * rgb[1] + camera.bias, 0.0, 255.0));
+            float c2 = static_cast<float>(std::clamp(camera.gain * rgb[2] + camera.bias, 0.0, 255.0));
+            if (c0 < 12.f || c1 < 12.f || c2 < 12.f || c0 > 243.f || c1 > 243.f || c2 > 243.f) continue;
+            const float wt = static_cast<float>(1.0 / (1.0 + p.depth * p.depth / 16.0));
+            const double du = p.u - calibration.cx, dv = p.v - calibration.cy;
+            const float r2 = static_cast<float>(std::min(1.5, (du * du + dv * dv) / rmax2));
+            pointObs[ptIdx].push_back({camIdx, {c0 / 255.f, c1 / 255.f, c2 / 255.f}, r2, wt});
+        }
+    }
+    // Step 0: Joint shared radial lens vignetting calibration (v1 * r^2 + v2 * r^4)
+    // alongside per-camera luminance log-gain across all multi-view point observations.
+    double vig1 = 0.0, vig2 = 0.0;
+    {
+        const int nCam = static_cast<int>(cameras.size());
+        std::vector<Eigen::Triplet<double>> vTrip;
+        Eigen::VectorXd vRhs = Eigen::VectorXd::Zero(nCam + 2);
+        std::size_t vigPairs = 0;
+        for (const auto& obs : pointObs) {
+            if (obs.size() < 2) continue;
+            for (std::size_t a = 0; a < obs.size(); ++a) {
+                for (std::size_t b = a + 1; b < obs.size(); ++b) {
+                    const auto& oa = obs[a];
+                    const auto& ob = obs[b];
+                    const double diff = std::max({std::abs(oa.rgb[0] - ob.rgb[0]),
+                                                  std::abs(oa.rgb[1] - ob.rgb[1]),
+                                                  std::abs(oa.rgb[2] - ob.rgb[2])});
+                    if (diff > 0.45) continue;
+                    const double dr2 = static_cast<double>(oa.r2) - static_cast<double>(ob.r2);
+                    if (std::abs(dr2) < 0.05) continue;
+                    const double dr4 = static_cast<double>(oa.r2) * oa.r2 - static_cast<double>(ob.r2) * ob.r2;
+                    const double lumA = 0.299 * oa.rgb[0] + 0.587 * oa.rgb[1] + 0.114 * oa.rgb[2];
+                    const double lumB = 0.299 * ob.rgb[0] + 0.587 * ob.rgb[1] + 0.114 * ob.rgb[2];
+                    const double y = std::clamp(std::log((lumB + 0.03) / (lumA + 0.03)), -0.6, 0.6);
+                    const double wt = static_cast<double>(std::min(oa.weight, ob.weight));
+                    const int ia = static_cast<int>(oa.cam), ib = static_cast<int>(ob.cam);
+                    const int iv1 = nCam, iv2 = nCam + 1;
+                    // Residual: (l_a - l_b + v1 * dr2 + v2 * dr4) - y = 0
+                    const int idx[4] = {ia, ib, iv1, iv2};
+                    const double val[4] = {1.0, -1.0, dr2, dr4};
+                    for (int r = 0; r < 4; ++r) {
+                        vRhs[idx[r]] += wt * val[r] * y;
+                        for (int c = 0; c < 4; ++c) {
+                            vTrip.emplace_back(idx[r], idx[c], wt * val[r] * val[c]);
+                        }
+                    }
+                    ++vigPairs;
+                }
+            }
+        }
+        if (vigPairs >= 200) {
+            for (int i = 0; i < nCam; ++i) vTrip.emplace_back(i, i, 2.0);
+            vTrip.emplace_back(nCam, nCam, 15.0);
+            vTrip.emplace_back(nCam + 1, nCam + 1, 25.0);
+            Eigen::SparseMatrix<double> Lv(nCam + 2, nCam + 2);
+            Lv.setFromTriplets(vTrip.begin(), vTrip.end());
+            Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> vSolver;
+            vSolver.compute(Lv);
+            if (vSolver.info() == Eigen::Success) {
+                const Eigen::VectorXd sol = vSolver.solve(vRhs);
+                if (vSolver.info() == Eigen::Success && sol.allFinite()) {
+                    vig1 = std::clamp(sol[nCam], -0.05, 0.40);
+                    vig2 = std::clamp(sol[nCam + 1], -0.15, 0.30);
+                    for (auto& obs : pointObs) {
+                        for (auto& o : obs) {
+                            const double s = std::clamp(std::exp(vig1 * o.r2 + vig2 * o.r2 * o.r2), 0.78, 1.45);
+                            for (int c = 0; c < 3; ++c) o.rgb[c] = static_cast<float>(std::min(1.0, o.rgb[c] * s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    struct PairStats {
+        int count{};
+        double sw{};
+        double sa[3]{}, sb[3]{}, saa[3]{}, sbb[3]{}, sab[3]{};
+    };
+    std::unordered_map<std::uint64_t, PairStats> pairs;
+    for (const auto& obs : pointObs) {
+        if (obs.size() < 2) continue;
+        for (std::size_t a = 0; a < obs.size(); ++a) {
+            for (std::size_t b = a + 1; b < obs.size(); ++b) {
+                const auto& oa = obs[a].cam < obs[b].cam ? obs[a] : obs[b];
+                const auto& ob = obs[a].cam < obs[b].cam ? obs[b] : obs[a];
+                const double diff = std::max({std::abs(oa.rgb[0] - ob.rgb[0]),
+                                              std::abs(oa.rgb[1] - ob.rgb[1]),
+                                              std::abs(oa.rgb[2] - ob.rgb[2])});
+                if (diff > 0.55) continue; // reject gross specular/dynamic outliers
+                const std::uint64_t key = (static_cast<std::uint64_t>(oa.cam) << 32) |
+                                          static_cast<std::uint64_t>(ob.cam);
+                auto& st = pairs[key];
+                const double wt = static_cast<double>(std::min(oa.weight, ob.weight));
+                ++st.count;
+                st.sw += wt;
+                for (int c = 0; c < 3; ++c) {
+                    const double va = oa.rgb[c], vb = ob.rgb[c];
+                    st.sa[c] += wt * va;
+                    st.sb[c] += wt * vb;
+                    st.saa[c] += wt * va * va;
+                    st.sbb[c] += wt * vb * vb;
+                    st.sab[c] += wt * va * vb;
+                }
+            }
+        }
+    }
+    std::vector<std::pair<std::pair<int, int>, PairStats>> activePairs;
+    activePairs.reserve(pairs.size());
+    for (const auto& [key, st] : pairs) {
+        if (st.count >= 12 && st.sw > 0.0) {
+            activePairs.push_back({{static_cast<int>(key >> 32), static_cast<int>(key & 0xffffffffULL)}, st});
+        }
+    }
+    if (activePairs.empty()) {
+        std::cout << "RGB color harmonization: no sufficient overlapping camera pairs" << std::endl;
+        return;
+    }
+    const int n = static_cast<int>(cameras.size());
+    double beforeSq = 0.0, afterSq = 0.0, totalW = 0.0;
+    std::array<std::vector<double>, 3> solvedG, solvedB;
+    for (int c = 0; c < 3; ++c) {
+        // Step 1: Log-space multiplicative gain harmonization (exact graph Laplacian).
+        // Solving (l_i - l_j = log(mean_j / mean_i)) eliminates the common-darkening
+        // degeneracy (g_i -> 0) while correcting both AE exposure and AWB channel ratios.
+        std::vector<Eigen::Triplet<double>> gTrip;
+        gTrip.reserve(activePairs.size() * 4 + static_cast<std::size_t>(n));
+        Eigen::VectorXd gRhs = Eigen::VectorXd::Zero(n);
+        for (const auto& [ij, st] : activePairs) {
+            const int i = ij.first, j = ij.second;
+            const double scale = std::min(st.sw, 40.0) / st.sw;
+            const double sw = st.sw * scale;
+            const double saa = st.saa[c] * scale, sbb = st.sbb[c] * scale, sab = st.sab[c] * scale;
+            const double ma = st.sa[c] / st.sw;
+            const double mb = st.sb[c] / st.sw;
+            const double delta = std::clamp(std::log((mb + 0.03) / (ma + 0.03)), -0.7, 0.7);
+            gTrip.emplace_back(i, i, sw);
+            gTrip.emplace_back(j, j, sw);
+            gTrip.emplace_back(i, j, -sw);
+            gTrip.emplace_back(j, i, -sw);
+            gRhs[i] += sw * delta;
+            gRhs[j] -= sw * delta;
+            beforeSq += std::max(0.0, saa - 2.0 * sab + sbb);
+            totalW += sw;
+        }
+        constexpr double lambdaLogGain = 1.5;
+        for (int i = 0; i < n; ++i) gTrip.emplace_back(i, i, lambdaLogGain);
+        Eigen::SparseMatrix<double> Lg(n, n);
+        Lg.setFromTriplets(gTrip.begin(), gTrip.end());
+        Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> gSolver;
+        gSolver.compute(Lg);
+        solvedG[c].assign(static_cast<std::size_t>(n), 1.0);
+        solvedB[c].assign(static_cast<std::size_t>(n), 0.0);
+        if (gSolver.info() == Eigen::Success) {
+            Eigen::VectorXd l = gSolver.solve(gRhs);
+            if (gSolver.info() == Eigen::Success && l.allFinite()) {
+                // Enforce exact zero-mean log-gain (geometric mean gain == 1.0).
+                const double meanL = l.mean();
+                for (int i = 0; i < n; ++i) {
+                    solvedG[c][static_cast<std::size_t>(i)] =
+                        std::clamp(std::exp(l[i] - meanL), 0.70, 1.45);
+                }
+            }
+        }
+        // Step 2: Small zero-mean additive bias harmonization on post-gain residuals.
+        std::vector<Eigen::Triplet<double>> bTrip;
+        bTrip.reserve(activePairs.size() * 4 + static_cast<std::size_t>(n));
+        Eigen::VectorXd bRhs = Eigen::VectorXd::Zero(n);
+        for (const auto& [ij, st] : activePairs) {
+            const int i = ij.first, j = ij.second;
+            const double sw = std::min(st.sw, 40.0);
+            const double ma = st.sa[c] / st.sw;
+            const double mb = st.sb[c] / st.sw;
+            const double gi = solvedG[c][static_cast<std::size_t>(i)];
+            const double gj = solvedG[c][static_cast<std::size_t>(j)];
+            const double deltaB = std::clamp(gj * mb - gi * ma, -0.25, 0.25);
+            bTrip.emplace_back(i, i, sw);
+            bTrip.emplace_back(j, j, sw);
+            bTrip.emplace_back(i, j, -sw);
+            bTrip.emplace_back(j, i, -sw);
+            bRhs[i] += sw * deltaB;
+            bRhs[j] -= sw * deltaB;
+        }
+        constexpr double lambdaBias = 8.0;
+        for (int i = 0; i < n; ++i) bTrip.emplace_back(i, i, lambdaBias);
+        Eigen::SparseMatrix<double> Lb(n, n);
+        Lb.setFromTriplets(bTrip.begin(), bTrip.end());
+        Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> bSolver;
+        bSolver.compute(Lb);
+        if (bSolver.info() == Eigen::Success) {
+            Eigen::VectorXd b = bSolver.solve(bRhs);
+            if (bSolver.info() == Eigen::Success && b.allFinite()) {
+                const double meanB = b.mean();
+                for (int i = 0; i < n; ++i) {
+                    solvedB[c][static_cast<std::size_t>(i)] =
+                        std::clamp(b[i] - meanB, -20.0 / 255.0, 20.0 / 255.0);
+                }
+            }
+        }
+        for (const auto& [ij, st] : activePairs) {
+            const int i = ij.first, j = ij.second;
+            const double scale = std::min(st.sw, 40.0) / st.sw;
+            const double sw = st.sw * scale;
+            const double sa = st.sa[c] * scale, sb = st.sb[c] * scale;
+            const double saa = st.saa[c] * scale, sbb = st.sbb[c] * scale, sab = st.sab[c] * scale;
+            const double gi = solvedG[c][static_cast<std::size_t>(i)];
+            const double bi = solvedB[c][static_cast<std::size_t>(i)];
+            const double gj = solvedG[c][static_cast<std::size_t>(j)];
+            const double bj = solvedB[c][static_cast<std::size_t>(j)];
+            const double db = bi - bj;
+            const double err = gi * gi * saa + gj * gj * sbb + db * db * sw
+                - 2.0 * gi * gj * sab + 2.0 * gi * db * sa - 2.0 * gj * db * sb;
+            afterSq += std::max(0.0, err);
+        }
+    }
+    for (std::size_t i = 0; i < cameras.size(); ++i) {
+        cameras[i].vignette1 = vig1;
+        cameras[i].vignette2 = vig2;
+        for (int c = 0; c < 3; ++c) {
+            const double g = solvedG[c][i];
+            const double b = solvedB[c][i] * 255.0;
+            cameras[i].colorGain[c] = cameras[i].gain * g;
+            cameras[i].colorBias[c] = cameras[i].bias * g + b;
+        }
+    }
+    const double rmseBefore = totalW > 0 ? std::sqrt(beforeSq / totalW) * 255.0 : 0.0;
+    const double rmseAfter = totalW > 0 ? std::sqrt(afterSq / totalW) * 255.0 : 0.0;
+    std::cout << "RGB global per-channel color harmonization: " << activePairs.size()
+              << " overlapping camera pairs; vignette=(" << vig1 << ", " << vig2
+              << "); cross-view RMSE " << rmseBefore
+              << " -> " << rmseAfter << " (0-255)" << std::endl;
+}
+
+void reprojectFinalRgbWithCameras(const std::vector<DiskVoxelFusion::SpatialChunk>& lidarTiles,
+                                  const std::vector<DiskVoxelFusion::SpatialChunk>& rgbTiles,
+                                  std::vector<MapRgbCamera>& cameras,
+                                  const Calibration& calibration,
+                                  const Options& options, const fs::path& scratch,
+                                  ImageCache& cache, StreamingProductStats& stats,
+                                  bool runRefinement = true) {
     if(cameras.empty()) {
         const auto& geometry = options.rgbFromLidarGeometry ? lidarTiles : rgbTiles;
         for (const auto& tile : geometry) stats.mapReprojectionCandidates += tile.count;
@@ -4401,60 +4830,1853 @@ void reprojectFinalRgb(const std::vector<DiskVoxelFusion::SpatialChunk>& lidarTi
     const bool needsDepth = options.rgbOcclusionCheck || (!options.rgbDirectColor &&
         (options.rgbPhotometricRefinement || options.rgbGeometricRefinement));
     if(needsDepth) buildMapRgbDepths(lidarTiles,cameras,calibration,options);
-    if(!options.rgbDirectColor)
+    if(!options.rgbDirectColor && runRefinement)
         refineMapRgbCameras(cameras,lidarTiles,calibration,options,cache,stats);
+    if(!options.rgbDirectColor)
+        harmonizeMapRgbCameras(cameras,lidarTiles,calibration,options,cache);
+    else {
+        for (auto& c : cameras) {
+            c.colorGain = {1.0, 1.0, 1.0};
+            c.colorBias = {0.0, 0.0, 0.0};
+        }
+    }
     std::vector<DiskVoxelFusion::SpatialChunk> coloredTiles;
     stats.sourceImagePoints.clear();stats.afterSurface=0;
     const auto& colorGeometry = options.rgbFromLidarGeometry ? lidarTiles : rgbTiles;
+    const QImage dimensions(calibration.imageWidth, calibration.imageHeight, QImage::Format_RGB888);
+    struct PatchKey {
+        std::int64_t x{}, y{}, z{};
+        std::uint8_t dir{};
+        bool operator==(const PatchKey& o) const {
+            return x == o.x && y == o.y && z == o.z && dir == o.dir;
+        }
+    };
+    struct PatchHash {
+        std::size_t operator()(const PatchKey& k) const {
+            std::uint64_t h = static_cast<std::uint64_t>(k.x) * 73856093ULL ^
+                static_cast<std::uint64_t>(k.y) * 19349663ULL ^
+                static_cast<std::uint64_t>(k.z) * 83492791ULL ^
+                (static_cast<std::uint64_t>(k.dir) * 2654435761ULL);
+            h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+            return static_cast<std::size_t>(h);
+        }
+    };
+    const double patchSize = std::max(0.03, options.rgbPatchSize);
+    const auto makePatchKey = [patchSize](const WeightedPoint& pt) -> PatchKey {
+        const auto ix = static_cast<std::int64_t>(std::floor(pt.x / patchSize));
+        const auto iy = static_cast<std::int64_t>(std::floor(pt.y / patchSize));
+        const auto iz = static_cast<std::int64_t>(std::floor(pt.z / patchSize));
+        std::uint8_t dir = 6;
+        const float ax = std::abs(pt.vx), ay = std::abs(pt.vy), az = std::abs(pt.vz);
+        if (ax * ax + ay * ay + az * az > 0.04f) {
+            if (ax >= ay && ax >= az) dir = pt.vx >= 0 ? 0 : 1;
+            else if (ay >= ax && ay >= az) dir = pt.vy >= 0 ? 2 : 3;
+            else dir = pt.vz >= 0 ? 4 : 5;
+        }
+        return {ix, iy, iz, dir};
+    };
+    const auto loadDepths = [&](const MapRgbCamera& camera, std::vector<float>& depths) {
+        if (!options.rgbOcclusionCheck) return;
+        depths.resize(static_cast<std::size_t>(calibration.imageWidth) * calibration.imageHeight);
+        std::ifstream depthFile(camera.depth, std::ios::binary);
+        depthFile.read(reinterpret_cast<char*>(depths.data()),
+                       static_cast<std::streamsize>(depths.size() * sizeof(float)));
+        if (!depthFile) throw std::runtime_error("cannot read accumulated visibility buffer");
+    };
+    const auto viewAlignment = [](const Vec3f& toward, const Vec3f& originalView, bool& backFacing) -> double {
+        backFacing = false;
+        const float vNorm = originalView.norm();
+        if (vNorm <= 0.2f) return 1.0;
+        const float tNorm = toward.norm();
+        if (tNorm <= 1e-6f) { backFacing = true; return 0.0; }
+        const double dot = static_cast<double>(toward.dot(originalView)) / (static_cast<double>(tNorm) * vNorm);
+        if (dot <= 0.0) { backFacing = true; return 0.0; }
+        return std::clamp(dot, 0.0, 1.0);
+    };
+    const auto computeTileNormals = [](const std::vector<WeightedPoint>& points,
+                                       std::vector<Vec3f>& cellNormals,
+                                       bool& hasStoredViews) {
+        cellNormals.clear();
+        hasStoredViews = false;
+        for (std::size_t i = 0; i < std::min<std::size_t>(points.size(), 256); ++i) {
+            if (Vec3f(points[i].vx, points[i].vy, points[i].vz).squaredNorm() > 0.04f) {
+                hasStoredViews = true;
+                break;
+            }
+        }
+        if (hasStoredViews) return;
+        struct CellAcc {
+            int count{};
+            Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+            Eigen::Matrix3d second = Eigen::Matrix3d::Zero();
+        };
+        constexpr double normalCell = 0.12;
+        std::unordered_map<VoxelKey, CellAcc, VoxelHash> accs;
+        std::vector<VoxelKey> keys(points.size());
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const VoxelKey k{static_cast<std::int64_t>(std::floor(points[i].x / normalCell)),
+                             static_cast<std::int64_t>(std::floor(points[i].y / normalCell)),
+                             static_cast<std::int64_t>(std::floor(points[i].z / normalCell))};
+            keys[i] = k;
+            auto& a = accs[k];
+            const Eigen::Vector3d p(points[i].x, points[i].y, points[i].z);
+            ++a.count;
+            a.mean += p;
+            a.second += p * p.transpose();
+        }
+        std::unordered_map<VoxelKey, Vec3f, VoxelHash> normals;
+        normals.reserve(accs.size());
+        for (const auto& [k, a] : accs) {
+            if (a.count < 5) continue;
+            const Eigen::Vector3d m = a.mean / a.count;
+            const Eigen::Matrix3d cov = a.second / a.count - m * m.transpose();
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
+            if (es.info() == Eigen::Success && es.eigenvalues()[2] > 1e-6 &&
+                es.eigenvalues()[0] < 0.25 * es.eigenvalues()[1]) {
+                normals.emplace(k, es.eigenvectors().col(0).normalized().cast<float>());
+            }
+        }
+        cellNormals.assign(points.size(), Vec3f::Zero());
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const auto it = normals.find(keys[i]);
+            if (it != normals.end()) cellNormals[i] = it->second;
+        }
+    };
+    const auto makePatchKeyWithNormal = [patchSize](const WeightedPoint& pt, const Vec3f* normal) -> PatchKey {
+        const auto ix = static_cast<std::int64_t>(std::floor(pt.x / patchSize));
+        const auto iy = static_cast<std::int64_t>(std::floor(pt.y / patchSize));
+        const auto iz = static_cast<std::int64_t>(std::floor(pt.z / patchSize));
+        // Only split horizontal surfaces (floor/ceiling) from vertical/sloped walls in the key.
+        // Do NOT split X-facing vs Y-facing walls into separate buckets, which would create an
+        // artificial seam at the 45-degree tangent of curved walls; 90-degree corners are
+        // separated below by checking continuous patch normal similarity.
+        std::uint8_t dir = 0;
+        const float vx = pt.vx, vy = pt.vy, vz = pt.vz;
+        const float vNorm2 = vx * vx + vy * vy + vz * vz;
+        if (normal && normal->squaredNorm() > 0.5f) {
+            dir = std::abs(normal->z()) > 0.72f ? 1 : 0;
+        } else if (vNorm2 > 0.04f) {
+            dir = ( std::abs(vz) / std::sqrt(vNorm2) ) > 0.72f ? 1 : 0;
+        }
+        return {ix, iy, iz, dir};
+    };
+
+    if (!options.rgbDirectColor && !options.rgbMultiViewBlend && options.rgbPatchConsistency) {
+        // Global 3-pass streaming MRF single-view selection + 3D Laplacian seam-leveling.
+        // Preserves crisp single-camera high-frequency textures (text/edges) while
+        // eliminating cross-camera color/exposure seams seamlessly across tile boundaries.
+        std::unordered_map<PatchKey, std::size_t, PatchHash> patchToId;
+        std::vector<PatchKey> idToPatch;
+        std::vector<Vec3f> patchNormalSum;
+        std::vector<bool> patchHasSignedView;
+        std::vector<std::unordered_map<std::size_t, double>> patchCamScores;
+        std::vector<std::unordered_map<std::size_t, std::uint32_t>> patchCamCounts;
+        std::vector<std::uint32_t> patchPointCount;
+        std::vector<std::vector<std::size_t>> tileVisibleCams(colorGeometry.size());
+
+        // Pass 1: Score all visible cameras per global surface patch (no JPEG decoding).
+        for (std::size_t tileId = 0; tileId < colorGeometry.size(); ++tileId) {
+            const auto& tile = colorGeometry[tileId];
+            auto points = DiskVoxelFusion::readChunk(tile.path);
+            if (options.rgbFromLidarGeometry && std::abs(options.mapVoxel - options.lidarMapVoxel) > 1e-7f)
+                points = reduceVoxels(points, options.mapVoxel, true);
+            stats.mapReprojectionCandidates += points.size();
+            std::vector<Vec3f> cellNormals;
+            bool hasStoredViews = false;
+            computeTileNormals(points, cellNormals, hasStoredViews);
+            std::vector<std::size_t> ptPatchId(points.size());
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const Vec3f* nPtr = cellNormals.empty() ? nullptr : &cellNormals[i];
+                const PatchKey k = makePatchKeyWithNormal(points[i], nPtr);
+                auto it = patchToId.find(k);
+                std::size_t pid = 0;
+                if (it == patchToId.end()) {
+                    pid = idToPatch.size();
+                    patchToId.emplace(k, pid);
+                    idToPatch.push_back(k);
+                    patchNormalSum.push_back(Vec3f::Zero());
+                    patchHasSignedView.push_back(false);
+                    patchCamScores.emplace_back();
+                    patchCamCounts.emplace_back();
+                    patchPointCount.push_back(0);
+                } else {
+                    pid = it->second;
+                }
+                ptPatchId[i] = pid;
+                ++patchPointCount[pid];
+                const Vec3f ov(points[i].vx, points[i].vy, points[i].vz);
+                if (ov.squaredNorm() > 0.04f) {
+                    patchNormalSum[pid] += ov.normalized();
+                    patchHasSignedView[pid] = true;
+                } else if (nPtr && nPtr->squaredNorm() > 0.5f) {
+                    Vec3f cn = *nPtr;
+                    if (patchNormalSum[pid].squaredNorm() > 1e-6f && patchNormalSum[pid].dot(cn) < 0.0f) cn = -cn;
+                    patchNormalSum[pid] += cn;
+                }
+            }
+            for (std::size_t camIdx = 0; camIdx < cameras.size(); ++camIdx) {
+                const auto& camera = cameras[camIdx];
+                if (!rgbCameraSeesTile(camera, tile.key, options.denoiseTileSize, calibration)) continue;
+                tileVisibleCams[tileId].push_back(camIdx);
+                std::vector<float> depths;
+                loadDepths(camera, depths);
+                for (std::size_t i = 0; i < points.size(); ++i) {
+                    const auto& point = points[i];
+                    const Vec3f world(point.x, point.y, point.z);
+                    const Vec3f toward = camera.position - world;
+                    const Vec3f origView(point.vx, point.vy, point.vz);
+                    bool backFacing = false;
+                    double align = viewAlignment(toward, origView, backFacing);
+                    if (backFacing) continue;
+                    bool hasNormal = (origView.squaredNorm() > 0.04f);
+                    if (!cellNormals.empty() && cellNormals[i].squaredNorm() > 0.5f) {
+                        const float tNorm = toward.norm();
+                        if (tNorm > 1e-6f) {
+                            align = std::clamp(static_cast<double>(std::abs(toward.dot(cellNormals[i])) / tNorm), 0.0, 1.0);
+                            hasNormal = true;
+                        }
+                    }
+                    if (hasNormal && align < 0.25) continue;
+                    const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                    ImageProjection p;
+                    if (!projectToImage(dimensions, local, calibration, p)) continue;
+                    if (options.rgbOcclusionCheck &&
+                        !isVisibleInImage(p, depths, calibration.imageWidth, calibration.imageHeight)) {
+                        ++stats.mapReprojectionOccludedTests;
+                        continue;
+                    }
+                    const double score = mapRgbViewScore(camera, p, calibration, align);
+                    if (score <= 0.0) continue;
+                    const std::size_t pid = ptPatchId[i];
+                    patchCamScores[pid][camIdx] += score;
+                    patchCamCounts[pid][camIdx] += 1;
+                }
+            }
+            if (tileId == 0 || (tileId + 1) % 25 == 0 || tileId + 1 == colorGeometry.size())
+                std::cout << "RGB patch scoring tile " << tileId + 1 << '/' << colorGeometry.size() << std::endl;
+        }
+
+        // Global MRF ICM smoothing over the 18-connected normal-compatible patch graph.
+        const std::size_t nPatches = idToPatch.size();
+        std::vector<Vec3f> patchNormal(nPatches, Vec3f::Zero());
+        for (std::size_t pid = 0; pid < nPatches; ++pid) {
+            if (patchNormalSum[pid].squaredNorm() > 1e-6f) patchNormal[pid] = patchNormalSum[pid].normalized();
+        }
+        patchNormalSum.clear(); patchNormalSum.shrink_to_fit();
+        const auto normalsCompatible = [&](std::size_t a, std::size_t b) -> bool {
+            if (patchNormal[a].squaredNorm() < 0.25f || patchNormal[b].squaredNorm() < 0.25f) return true;
+            const float d = patchNormal[a].dot(patchNormal[b]);
+            return (patchHasSignedView[a] && patchHasSignedView[b]) ? (d > 0.65f) : (std::abs(d) > 0.65f);
+        };
+        std::vector<std::vector<std::size_t>> adj(nPatches);
+        for (std::size_t pid = 0; pid < nPatches; ++pid) {
+            const PatchKey& k = idToPatch[pid];
+            for (int dx = -1; dx <= 1; ++dx)
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        if (std::abs(dx) + std::abs(dy) + std::abs(dz) > 2) continue;
+                        const auto it = patchToId.find({k.x + dx, k.y + dy, k.z + dz, k.dir});
+                        if (it != patchToId.end() && normalsCompatible(pid, it->second)) {
+                            adj[pid].push_back(it->second);
+                        }
+                    }
+        }
+        std::vector<int> patchCam(nPatches, -1);
+        std::vector<int> fallbackBestCam(nPatches, -1);
+        std::vector<double> patchBestScore(nPatches, 0.0);
+        std::vector<std::uint32_t> patchMaxCount(nPatches, 0);
+        for (std::size_t pid = 0; pid < nPatches; ++pid) {
+            for (const auto& [camIdx, sc] : patchCamScores[pid]) {
+                if (sc > patchBestScore[pid] || (sc == patchBestScore[pid] && static_cast<int>(camIdx) < fallbackBestCam[pid])) {
+                    patchBestScore[pid] = sc;
+                    fallbackBestCam[pid] = static_cast<int>(camIdx);
+                }
+            }
+            for (const auto& [camIdx, ct] : patchCamCounts[pid]) {
+                (void)camIdx;
+                if (ct > patchMaxCount[pid]) patchMaxCount[pid] = ct;
+            }
+        }
+        // Greedy large-region set-cover initialization weighted by raw patch quality:
+        // favours sharp, low-motion, close-up views that cover large contiguous regions
+        // instead of letting blurry/distant wide-FOV frames steal textured walls.
+        std::vector<std::vector<std::pair<std::size_t, double>>> camGoodPatches(cameras.size());
+        std::vector<std::vector<std::pair<std::size_t, double>>> patchGoodCams(nPatches);
+        std::vector<double> camGain(cameras.size(), 0.0);
+        for (std::size_t pid = 0; pid < nPatches; ++pid) {
+            if (patchBestScore[pid] <= 0.0) continue;
+            const auto minCnt = static_cast<std::uint32_t>(0.70 * patchMaxCount[pid]);
+            for (const auto& [camIdx, sc] : patchCamScores[pid]) {
+                if (sc >= 0.72 * patchBestScore[pid] && patchCamCounts[pid][camIdx] >= minCnt) {
+                    camGoodPatches[camIdx].emplace_back(pid, sc);
+                    patchGoodCams[pid].emplace_back(camIdx, sc);
+                    camGain[camIdx] += sc;
+                }
+            }
+        }
+        for (;;) {
+            int bestC = -1;
+            double bestG = 0.0;
+            for (std::size_t c = 0; c < cameras.size(); ++c) {
+                if (camGain[c] > bestG) {
+                    bestG = camGain[c];
+                    bestC = static_cast<int>(c);
+                }
+            }
+            if (bestC < 0) break;
+            camGain[static_cast<std::size_t>(bestC)] = 0.0;
+            for (const auto& [pid, unusedSc] : camGoodPatches[static_cast<std::size_t>(bestC)]) {
+                (void)unusedSc;
+                if (patchCam[pid] >= 0) continue;
+                patchCam[pid] = bestC;
+                for (const auto& [otherC, w] : patchGoodCams[pid]) {
+                    if (static_cast<int>(otherC) != bestC) camGain[otherC] -= w;
+                }
+            }
+        }
+        camGoodPatches.clear(); camGoodPatches.shrink_to_fit();
+        patchGoodCams.clear(); patchGoodCams.shrink_to_fit();
+        for (std::size_t pid = 0; pid < nPatches; ++pid) {
+            if (patchCam[pid] < 0) patchCam[pid] = fallbackBestCam[pid];
+        }
+
+        constexpr double mrfBeta = 0.55;
+        for (int iter = 0; iter < 10; ++iter) {
+            std::size_t changed = 0;
+            for (std::size_t pid = 0; pid < nPatches; ++pid) {
+                if (patchCam[pid] < 0 || patchBestScore[pid] <= 0.0) continue;
+                std::unordered_map<std::size_t, int> nbrVotes;
+                for (const std::size_t nb : adj[pid]) {
+                    if (patchCam[nb] >= 0) ++nbrVotes[static_cast<std::size_t>(patchCam[nb])];
+                }
+                double bestObj = -1.0;
+                int bestC = patchCam[pid];
+                for (const auto& [camIdx, sc] : patchCamScores[pid]) {
+                    const std::uint32_t ct = patchCamCounts[pid][camIdx];
+                    if (sc < 0.35 * patchBestScore[pid] || ct < static_cast<std::uint32_t>(0.55 * patchMaxCount[pid])) continue;
+                    const auto vit = nbrVotes.find(camIdx);
+                    const int votes = vit == nbrVotes.end() ? 0 : vit->second;
+                    const double obj = (sc / patchBestScore[pid]) + mrfBeta * votes;
+                    if (obj > bestObj || (obj == bestObj && static_cast<int>(camIdx) < bestC)) {
+                        bestObj = obj;
+                        bestC = static_cast<int>(camIdx);
+                    }
+                }
+                if (bestC != patchCam[pid]) {
+                    patchCam[pid] = bestC;
+                    ++changed;
+                }
+            }
+            if (changed == 0) break;
+        }
+        // Keep a compact top-K candidate list per patch for the photo-consistent seam MRF.
+        constexpr int kSeamCands = 10;
+        std::vector<std::array<int, kSeamCands>> patchCands(nPatches);
+        std::vector<std::array<float, kSeamCands>> patchCandData(nPatches);
+        for (std::size_t pid = 0; pid < nPatches; ++pid) {
+            patchCands[pid].fill(-1);
+            patchCandData[pid].fill(1.0f);
+            if (patchBestScore[pid] <= 0.0) continue;
+            std::vector<std::pair<double, int>> list;
+            for (const auto& [camIdx, sc] : patchCamScores[pid]) {
+                const std::uint32_t ct = patchCamCounts[pid][camIdx];
+                const bool isCur = static_cast<int>(camIdx) == patchCam[pid];
+                if (!isCur && (sc < 0.35 * patchBestScore[pid] ||
+                               ct < static_cast<std::uint32_t>(0.55 * patchMaxCount[pid]))) continue;
+                list.emplace_back(isCur ? 1e30 : sc, static_cast<int>(camIdx));
+            }
+            std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (int k = 0; k < kSeamCands && k < static_cast<int>(list.size()); ++k) {
+                const int c = list[static_cast<std::size_t>(k)].second;
+                patchCands[pid][static_cast<std::size_t>(k)] = c;
+                const double sc = patchCamScores[pid][static_cast<std::size_t>(c)];
+                patchCandData[pid][static_cast<std::size_t>(k)] =
+                    static_cast<float>(1.0 - std::clamp(sc / patchBestScore[pid], 0.0, 1.0));
+            }
+        }
+        // Release scoring maps to free RAM before Pass 2.
+        patchCamScores.clear(); patchCamScores.shrink_to_fit();
+        patchCamCounts.clear(); patchCamCounts.shrink_to_fit();
+
+        struct SeamEdge { std::size_t p{}, q{}; };
+        std::vector<SeamEdge> seams;
+        struct PatchSeamLink { std::size_t seamIdx{}; std::size_t partnerCam{}; float sign{}; };
+        std::unordered_map<std::size_t, std::vector<PatchSeamLink>> patchSeamLinks;
+        if (options.rgbSeamLeveling) {
+            for (std::size_t p = 0; p < nPatches; ++p) {
+                if (patchCam[p] < 0) continue;
+                for (const std::size_t q : adj[p]) {
+                    if (q > p && patchCam[q] >= 0 && patchCam[q] != patchCam[p]) {
+                        const std::size_t sIdx = seams.size();
+                        seams.push_back({p, q});
+                        patchSeamLinks[p].push_back({sIdx, static_cast<std::size_t>(patchCam[q]), 1.0f});
+                        patchSeamLinks[q].push_back({sIdx, static_cast<std::size_t>(patchCam[p]), -1.0f});
+                    }
+                }
+            }
+        }
+        std::cout << "RGB MRF region selection: " << nPatches << " patches, " << seams.size() << " camera seams" << std::endl;
+
+        // Post-MRF Seam-Graph Sub-Pixel Alignment: directly locks every pair of adjacent
+        // winning cameras that meet at an MRF seam (even if separated by 40+ frames or a
+        // 3x-4x depth difference!) via 3D-tangent-plane scale-invariant ZNCC + exact
+        // depth-ratio normal equations.
+        const auto alignSeamGraph = [&]() {
+            if (!options.rgbGeometricRefinement || seams.empty() || cameras.size() < 2) return;
+            struct PairSample { Vec3f pos; Vec3f normal; };
+            std::unordered_map<std::uint64_t, std::vector<PairSample>> pairPoints;
+            std::unordered_map<std::size_t, std::vector<std::uint64_t>> camToPairs;
+            for (const auto& s : seams) {
+                const std::size_t ca = static_cast<std::size_t>(std::min(patchCam[s.p], patchCam[s.q]));
+                const std::size_t cb = static_cast<std::size_t>(std::max(patchCam[s.p], patchCam[s.q]));
+                const std::uint64_t pkey = (static_cast<std::uint64_t>(ca) << 32) | static_cast<std::uint64_t>(cb);
+                pairPoints[pkey];
+                camToPairs[ca].push_back(pkey);
+                camToPairs[cb].push_back(pkey);
+            }
+            for (auto& [cid, vec] : camToPairs) {
+                std::sort(vec.begin(), vec.end());
+                vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+            }
+            for (std::size_t tileId = 0; tileId < colorGeometry.size(); ++tileId) {
+                const auto& tile = colorGeometry[tileId];
+                auto points = DiskVoxelFusion::readChunk(tile.path);
+                if (options.rgbFromLidarGeometry && std::abs(options.mapVoxel - options.lidarMapVoxel) > 1e-7f)
+                    points = reduceVoxels(points, options.mapVoxel, true);
+                std::vector<Vec3f> cellNormals;
+                bool hasStoredViews = false;
+                computeTileNormals(points, cellNormals, hasStoredViews);
+                for (std::size_t i = 0; i < points.size(); i += 5) {
+                    const PatchKey k = makePatchKeyWithNormal(points[i], cellNormals.empty() ? nullptr : &cellNormals[i]);
+                    const auto pit = patchToId.find(k);
+                    if (pit == patchToId.end() || patchCam[pit->second] < 0) continue;
+                    const std::size_t ownerCam = static_cast<std::size_t>(patchCam[pit->second]);
+                    const auto qit = camToPairs.find(ownerCam);
+                    if (qit == camToPairs.end()) continue;
+                    const Vec3f wpt(points[i].x, points[i].y, points[i].z);
+                    const Vec3f nrm = patchNormal[pit->second];
+                    for (const std::uint64_t pkey : qit->second) {
+                        auto& ptsVec = pairPoints[pkey];
+                        if (ptsVec.size() >= 240) continue;
+                        const std::size_t ca = static_cast<std::size_t>(pkey >> 32);
+                        const std::size_t cb = static_cast<std::size_t>(pkey & 0xffffffffULL);
+                        const std::size_t other = (ownerCam == ca) ? cb : ca;
+                        const Vec3f locOther = (cameras[other].lidarFromWorld * Eigen::Vector4f(wpt.x(), wpt.y(), wpt.z(), 1.f)).head<3>();
+                        ImageProjection pOther;
+                        if (!projectToImage(dimensions, locOther, calibration, pOther)) continue;
+                        if (pOther.u < 20.0 || pOther.u >= calibration.imageWidth - 20.0 ||
+                            pOther.v < 20.0 || pOther.v >= calibration.imageHeight - 20.0) continue;
+                        ptsVec.push_back({wpt, nrm});
+                    }
+                }
+            }
+            const auto extractGray = [](const QImage& im) {
+                const int w = im.width(), h = im.height();
+                std::vector<float> g(static_cast<std::size_t>(w) * h);
+                for (int y = 0; y < h; ++y) {
+                    const auto* row = im.constScanLine(y);
+                    for (int x = 0; x < w; ++x) {
+                        g[static_cast<std::size_t>(y * w + x)] =
+                            0.299f * row[x * 3] + 0.587f * row[x * 3 + 1] + 0.114f * row[x * 3 + 2];
+                    }
+                }
+                return g;
+            };
+            const auto sampleGrayBilinear = [](const std::vector<float>& g, int w, int h, double u, double v) -> double {
+                const int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, w - 2);
+                const int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, h - 2);
+                const double dx = u - x0, dy = v - y0;
+                const std::size_t row0 = static_cast<std::size_t>(y0 * w + x0);
+                const std::size_t row1 = static_cast<std::size_t>((y0 + 1) * w + x0);
+                return g[row0] * (1.0 - dx) * (1.0 - dy) + g[row0 + 1] * dx * (1.0 - dy) +
+                       g[row1] * (1.0 - dx) * dy + g[row1 + 1] * dx * dy;
+            };
+            struct SeamShiftConstraint {
+                std::size_t ca{}, cb{};
+                double du{}, dv{}, rz{}, depthRatio{}, weight{};
+            };
+            const int w = calibration.imageWidth, h = calibration.imageHeight;
+            constexpr int rad = 5, searchRad = 14;
+            constexpr int pLen = (2 * rad + 1) * (2 * rad + 1);
+            // Pre-decode grayscale + depth for unique active seam cameras (thread-safe read-only for workers).
+            std::unordered_map<std::size_t, std::vector<float>> activeGray;
+            std::unordered_map<std::size_t, std::vector<float>> activeDep;
+            std::vector<std::pair<std::uint64_t, const std::vector<PairSample>*>> jobs;
+            jobs.reserve(pairPoints.size());
+            for (const auto& [pkey, ptsVec] : pairPoints) {
+                if (ptsVec.size() < 8) continue;
+                jobs.emplace_back(pkey, &ptsVec);
+                const std::size_t c1 = static_cast<std::size_t>(pkey >> 32);
+                const std::size_t c2 = static_cast<std::size_t>(pkey & 0xffffffffULL);
+                for (const std::size_t cid : {c1, c2}) {
+                    if (activeGray.find(cid) != activeGray.end()) continue;
+                    QImage im; double sh = 0;
+                    if (!cache.get(cameras[cid].image, im, sh)) {
+                        activeGray.emplace(cid, std::vector<float>{});
+                        continue;
+                    }
+                    activeGray.emplace(cid, extractGray(im));
+                    std::vector<float> dep;
+                    loadDepths(cameras[cid], dep);
+                    activeDep.emplace(cid, std::move(dep));
+                }
+            }
+            std::vector<SeamShiftConstraint> jobResults(jobs.size());
+            std::vector<bool> jobValid(jobs.size(), false);
+            const auto runJob = [&](std::size_t ji) {
+                const std::uint64_t pkey = jobs[ji].first;
+                const auto& ptsVec = *jobs[ji].second;
+                std::size_t ca = static_cast<std::size_t>(pkey >> 32);
+                std::size_t cb = static_cast<std::size_t>(pkey & 0xffffffffULL);
+                double sumZA = 0.0, sumZB = 0.0; int cntZ = 0;
+                for (std::size_t i = 0; i < std::min<std::size_t>(ptsVec.size(), 24); ++i) {
+                    const Vec3f& wp = ptsVec[i].pos;
+                    const float zA = (cameras[ca].lidarFromWorld * Eigen::Vector4f(wp.x(), wp.y(), wp.z(), 1.f)).z();
+                    const float zB = (cameras[cb].lidarFromWorld * Eigen::Vector4f(wp.x(), wp.y(), wp.z(), 1.f)).z();
+                    if (zA > 0.2f && zB > 0.2f) { sumZA += zA; sumZB += zB; ++cntZ; }
+                }
+                if (cntZ > 0 && sumZA > sumZB) std::swap(ca, cb);
+                const auto& grayA = activeGray.at(ca);
+                const auto& grayB = activeGray.at(cb);
+                if (grayA.empty() || grayB.empty()) return;
+                const auto& depA = activeDep.at(ca);
+                const auto& depB = activeDep.at(cb);
+                std::vector<double> dxs, dys, uRels, vRels, ratios;
+                for (const auto& sample : ptsVec) {
+                    const Vec3f& wpt = sample.pos;
+                    const Vec3f locA = (cameras[ca].lidarFromWorld * Eigen::Vector4f(wpt.x(), wpt.y(), wpt.z(), 1.f)).head<3>();
+                    const Vec3f locB = (cameras[cb].lidarFromWorld * Eigen::Vector4f(wpt.x(), wpt.y(), wpt.z(), 1.f)).head<3>();
+                    ImageProjection pA, pB;
+                    if (!projectToImage(dimensions, locA, calibration, pA) || !projectToImage(dimensions, locB, calibration, pB)) continue;
+                    if (options.rgbOcclusionCheck &&
+                        (!isVisibleInImage(pA, depA, w, h) || !isVisibleInImage(pB, depB, w, h))) continue;
+                    const double depthRatio = std::clamp(pA.depth / std::max(0.2, pB.depth), 0.12, 1.5);
+                    Vec3f nrm = sample.normal;
+                    if (nrm.squaredNorm() < 0.25f) nrm = (cameras[cb].position - wpt).normalized();
+                    else nrm.normalize();
+                    Vec3f up = (std::abs(nrm.z()) < 0.9f) ? Vec3f(0.f, 0.f, 1.f) : Vec3f(1.f, 0.f, 0.f);
+                    Vec3f t1 = up.cross(nrm).normalized();
+                    Vec3f t2 = nrm.cross(t1).normalized();
+                    const float step3D = static_cast<float>(std::max(pA.depth, pB.depth) / calibration.fx);
+                    double ref[pLen], meanA = 0.0;
+                    int bCoordsU[pLen], bCoordsV[pLen];
+                    bool gridOk = true;
+                    int k = 0;
+                    for (int dy = -rad; dy <= rad && gridOk; ++dy) {
+                        for (int dx = -rad; dx <= rad; ++dx) {
+                            const Vec3f q3 = wpt + (static_cast<float>(dx) * t1 + static_cast<float>(dy) * t2) * step3D;
+                            const Vec3f qA = (cameras[ca].lidarFromWorld * Eigen::Vector4f(q3.x(), q3.y(), q3.z(), 1.f)).head<3>();
+                            const Vec3f qB = (cameras[cb].lidarFromWorld * Eigen::Vector4f(q3.x(), q3.y(), q3.z(), 1.f)).head<3>();
+                            ImageProjection pqA, pqB;
+                            if (!projectToImage(dimensions, qA, calibration, pqA) || !projectToImage(dimensions, qB, calibration, pqB)) {
+                                gridOk = false; break;
+                            }
+                            if (pqA.u < 2.0 || pqA.u >= w - 3.0 || pqA.v < 2.0 || pqA.v >= h - 3.0) {
+                                gridOk = false; break;
+                            }
+                            const int bx0 = static_cast<int>(std::lround(pqB.u));
+                            const int by0 = static_cast<int>(std::lround(pqB.v));
+                            if (bx0 < searchRad + 1 || bx0 >= w - searchRad - 1 ||
+                                by0 < searchRad + 1 || by0 >= h - searchRad - 1) {
+                                gridOk = false; break;
+                            }
+                            const double valA = sampleGrayBilinear(grayA, w, h, pqA.u, pqA.v);
+                            ref[k] = valA; meanA += valA;
+                            bCoordsU[k] = bx0; bCoordsV[k] = by0;
+                            ++k;
+                        }
+                    }
+                    if (!gridOk) continue;
+                    meanA /= pLen;
+                    double varA = 0.0;
+                    for (int i = 0; i < pLen; ++i) { ref[i] -= meanA; varA += ref[i] * ref[i]; }
+                    if (varA < 36.0 * pLen) continue;
+                    const double invNormA = 1.0 / std::sqrt(varA);
+                    double scoresGrid[2 * searchRad + 1][2 * searchRad + 1];
+                    double bestC = -2.0; int bx = 0, by = 0;
+                    for (int sy = -searchRad; sy <= searchRad; ++sy) {
+                        for (int sx = -searchRad; sx <= searchRad; ++sx) {
+                            double meanB = 0.0, sumB2 = 0.0, dotAB = 0.0;
+                            for (int j = 0; j < pLen; ++j) {
+                                const double vb = grayB[static_cast<std::size_t>((bCoordsV[j] + sy) * w + (bCoordsU[j] + sx))];
+                                meanB += vb; sumB2 += vb * vb; dotAB += ref[j] * vb;
+                            }
+                            const double varB = sumB2 - (meanB * meanB) / pLen;
+                            const double corr = varB > 12.0 * pLen ? (dotAB * invNormA / std::sqrt(varB)) : -2.0;
+                            scoresGrid[sy + searchRad][sx + searchRad] = corr;
+                            if (corr > bestC) { bestC = corr; bx = sx; by = sy; }
+                        }
+                    }
+                    const double minCorr = (depthRatio < 0.6) ? 0.78 : 0.84;
+                    if (bestC < minCorr || std::abs(bx) == searchRad || std::abs(by) == searchRad) continue;
+                    const double cxL = scoresGrid[by + searchRad][bx + searchRad - 1];
+                    const double cxR = scoresGrid[by + searchRad][bx + searchRad + 1];
+                    const double cyU = scoresGrid[by + searchRad - 1][bx + searchRad];
+                    const double cyD = scoresGrid[by + searchRad + 1][bx + searchRad];
+                    const double subX = (cxL + cxR - 2.0 * bestC < -1e-6) ? std::clamp(0.5 * (cxL - cxR) / (cxL + cxR - 2.0 * bestC), -0.5, 0.5) : 0.0;
+                    const double subY = (cyU + cyD - 2.0 * bestC < -1e-6) ? std::clamp(0.5 * (cyU - cyD) / (cyU + cyD - 2.0 * bestC), -0.5, 0.5) : 0.0;
+                    dxs.push_back(static_cast<double>(bx) + subX);
+                    dys.push_back(static_cast<double>(by) + subY);
+                    uRels.push_back(pB.u - calibration.cx);
+                    vRels.push_back(pB.v - calibration.cy);
+                    ratios.push_back(depthRatio);
+                }
+                if (dxs.size() < 4) return;
+                auto vecMedian = [](std::vector<double> v) {
+                    const auto mid = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2);
+                    std::nth_element(v.begin(), mid, v.end());
+                    return *mid;
+                };
+                const double medX = vecMedian(dxs), medY = vecMedian(dys), medR = vecMedian(ratios);
+                std::vector<double> errs; errs.reserve(dxs.size());
+                for (std::size_t i = 0; i < dxs.size(); ++i) errs.push_back(std::hypot(dxs[i] - medX, dys[i] - medY));
+                if (vecMedian(errs) > 2.5) return;
+                // Robust 3-DoF (du, dv, roll rz) fit on inliers:
+                // dx_i = du - rz * vRel_i,  dy_i = dv + rz * uRel_i
+                Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                int nInliers = 0;
+                for (std::size_t i = 0; i < dxs.size(); ++i) {
+                    if (errs[i] > 3.0) continue;
+                    const double u = uRels[i], v = vRels[i];
+                    Eigen::RowVector3d Jx(1.0, 0.0, -v);
+                    Eigen::RowVector3d Jy(0.0, 1.0, u);
+                    H += Jx.transpose() * Jx + Jy.transpose() * Jy;
+                    g += Jx.transpose() * dxs[i] + Jy.transpose() * dys[i];
+                    ++nInliers;
+                }
+                double fitDu = medX, fitDv = medY, fitRz = 0.0;
+                if (nInliers >= 6) {
+                    H(2, 2) += 60000.0; // strong ridge prior: only activate roll when points span wide lever arm
+                    const Eigen::Vector3d sol = H.ldlt().solve(g);
+                    if (sol.allFinite() && std::hypot(sol[0] - medX, sol[1] - medY) < 4.0) {
+                        fitDu = sol[0];
+                        fitDv = sol[1];
+                        fitRz = std::clamp(sol[2], -0.028, 0.028);
+                    }
+                }
+                jobResults[ji] = {ca, cb, fitDu, fitDv, fitRz, medR, std::min<double>(static_cast<double>(dxs.size()), 25.0)};
+                jobValid[ji] = true;
+            };
+            if (!jobs.empty()) {
+                const std::size_t workers = std::min<std::size_t>(
+                    std::max<unsigned>(1u, std::thread::hardware_concurrency()), jobs.size());
+                if (workers <= 1) {
+                    for (std::size_t ji = 0; ji < jobs.size(); ++ji) runJob(ji);
+                } else {
+                    std::atomic<std::size_t> nextJob{0};
+                    std::vector<std::thread> threads;
+                    threads.reserve(workers);
+                    for (std::size_t t = 0; t < workers; ++t) {
+                        threads.emplace_back([&]() {
+                            for (;;) {
+                                const std::size_t ji = nextJob.fetch_add(1);
+                                if (ji >= jobs.size()) break;
+                                runJob(ji);
+                            }
+                        });
+                    }
+                    for (auto& th : threads) th.join();
+                }
+            }
+            std::vector<SeamShiftConstraint> constraints;
+            for (std::size_t ji = 0; ji < jobs.size(); ++ji) {
+                if (jobValid[ji]) constraints.push_back(jobResults[ji]);
+            }
+            if (!constraints.empty()) {
+                const int nC = static_cast<int>(cameras.size());
+                std::vector<Eigen::Triplet<double>> trip, rzTrip;
+                trip.reserve(constraints.size() * 4 + static_cast<std::size_t>(nC));
+                rzTrip.reserve(constraints.size() * 4 + static_cast<std::size_t>(nC));
+                Eigen::VectorXd rhsU = Eigen::VectorXd::Zero(nC);
+                Eigen::VectorXd rhsV = Eigen::VectorXd::Zero(nC);
+                Eigen::VectorXd rhsRz = Eigen::VectorXd::Zero(nC);
+                double beforeErr = 0.0, totalW = 0.0;
+                for (const auto& c : constraints) {
+                    const int ia = static_cast<int>(c.ca), ib = static_cast<int>(c.cb);
+                    const double s = c.depthRatio;
+                    trip.emplace_back(ia, ia, c.weight * s * s);
+                    trip.emplace_back(ib, ib, c.weight);
+                    trip.emplace_back(ia, ib, -c.weight * s);
+                    trip.emplace_back(ib, ia, -c.weight * s);
+                    rhsU[ib] += c.weight * c.du; rhsU[ia] -= c.weight * s * c.du;
+                    rhsV[ib] += c.weight * c.dv; rhsV[ia] -= c.weight * s * c.dv;
+                    // Roll graph Laplacian: rz_b - rz_a = c.rz
+                    rzTrip.emplace_back(ia, ia, c.weight);
+                    rzTrip.emplace_back(ib, ib, c.weight);
+                    rzTrip.emplace_back(ia, ib, -c.weight);
+                    rzTrip.emplace_back(ib, ia, -c.weight);
+                    rhsRz[ib] += c.weight * c.rz; rhsRz[ia] -= c.weight * c.rz;
+                    beforeErr += c.weight * std::hypot(c.du, c.dv);
+                    totalW += c.weight;
+                }
+                constexpr double lamShift = 0.15;
+                constexpr double lamRoll = 2.0;
+                for (int i = 0; i < nC; ++i) {
+                    trip.emplace_back(i, i, lamShift);
+                    rzTrip.emplace_back(i, i, lamRoll);
+                }
+                Eigen::SparseMatrix<double> L(nC, nC), Lrz(nC, nC);
+                L.setFromTriplets(trip.begin(), trip.end());
+                Lrz.setFromTriplets(rzTrip.begin(), rzTrip.end());
+                Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver, rzSolver;
+                solver.compute(L);
+                rzSolver.compute(Lrz);
+                if (solver.info() == Eigen::Success) {
+                    const Eigen::VectorXd solU = solver.solve(rhsU);
+                    const Eigen::VectorXd solV = solver.solve(rhsV);
+                    Eigen::VectorXd solRz = Eigen::VectorXd::Zero(nC);
+                    if (rzSolver.info() == Eigen::Success) {
+                        const Eigen::VectorXd r = rzSolver.solve(rhsRz);
+                        if (rzSolver.info() == Eigen::Success && r.allFinite()) solRz = r;
+                    }
+                    if (solver.info() == Eigen::Success && solU.allFinite() && solV.allFinite()) {
+                        double afterErr = 0.0;
+                        for (const auto& c : constraints) {
+                            const double ru = (solU[static_cast<Eigen::Index>(c.cb)] - c.depthRatio * solU[static_cast<Eigen::Index>(c.ca)]) - c.du;
+                            const double rv = (solV[static_cast<Eigen::Index>(c.cb)] - c.depthRatio * solV[static_cast<Eigen::Index>(c.ca)]) - c.dv;
+                            afterErr += c.weight * std::hypot(ru, rv);
+                        }
+                        Mat4d camFromLidar = Mat4d::Identity();
+                        camFromLidar.block<3, 3>(0, 0) = calibration.lidarToCameraR;
+                        camFromLidar.block<3, 1>(0, 3) = calibration.lidarToCameraT;
+                        const Mat4d lidarFromCam = camFromLidar.inverse();
+                        std::vector<MapRgbCamera> updatedCams;
+                        std::size_t shiftedCount = 0;
+                        for (int i = 0; i < nC; ++i) {
+                            const double du = std::clamp(solU[i], -12.0, 12.0);
+                            const double dv = std::clamp(solV[i], -12.0, 12.0);
+                            const double rz = std::clamp(solRz[i], -0.025, 0.025);
+                            if (std::hypot(du, dv) < 0.15 && std::abs(rz) < 0.001) continue;
+                            const double ry = du / calibration.fx;
+                            const double rx = -dv / calibration.fy;
+                            Mat4d delta = Mat4d::Identity();
+                            delta.block<3, 3>(0, 0) =
+                                (Eigen::AngleAxisd(rz, Eigen::Vector3d::UnitZ()) *
+                                 Eigen::AngleAxisd(rx, Eigen::Vector3d::UnitX()) *
+                                 Eigen::AngleAxisd(ry, Eigen::Vector3d::UnitY())).toRotationMatrix();
+                            const Mat4d w2c = delta * camFromLidar * cameras[static_cast<std::size_t>(i)].lidarFromWorld.cast<double>();
+                            cameras[static_cast<std::size_t>(i)].lidarFromWorld = (lidarFromCam * w2c).cast<float>();
+                            cameras[static_cast<std::size_t>(i)].position = w2c.inverse().block<3, 1>(0, 3).cast<float>();
+                            updatedCams.push_back(cameras[static_cast<std::size_t>(i)]);
+                            ++shiftedCount;
+                        }
+                        if (options.rgbOcclusionCheck && !updatedCams.empty()) {
+                            buildMapRgbDepths(lidarTiles, updatedCams, calibration, options);
+                        }
+                        std::cout << "RGB seam-graph 3-DoF ZNCC alignment: " << constraints.size()
+                                  << " winning camera pairs, " << shiftedCount << " cameras aligned; residual "
+                                  << (totalW > 0 ? beforeErr / totalW : 0.0) << " -> "
+                                  << (totalW > 0 ? afterErr / totalW : 0.0) << " px" << std::endl;
+                    }
+                }
+            }
+        };
+        alignSeamGraph();
+
+        // Photo-consistent seam MRF (Lempitsky/Waechter style): measure, for every patch and
+        // every pair of its candidate cameras, how different the two views actually look on
+        // the same 3D sample points (after colour harmonization, with DC removed). Seams are
+        // then pushed onto plain surfaces where views agree, and away from text/edges where
+        // any residual misregistration would show up as a visible step or doubled letters.
+        if (std::getenv("OFFLINE_RGB_NO_SEAM_MRF") == nullptr) {
+            constexpr int kSamples = 48;
+            const std::size_t K = kSeamCands;
+            std::vector<std::int16_t> samples(nPatches * K * kSamples, static_cast<std::int16_t>(-1));
+            std::vector<float> gradSum(nPatches * K, 0.0f), gradCnt(nPatches * K, 0.0f);
+            for (std::size_t tileId = 0; tileId < colorGeometry.size(); ++tileId) {
+                const auto& tile = colorGeometry[tileId];
+                auto points = DiskVoxelFusion::readChunk(tile.path);
+                if (options.rgbFromLidarGeometry && std::abs(options.mapVoxel - options.lidarMapVoxel) > 1e-7f)
+                    points = reduceVoxels(points, options.mapVoxel, true);
+                std::vector<Vec3f> cellNormals;
+                bool hasStoredViews = false;
+                computeTileNormals(points, cellNormals, hasStoredViews);
+                std::unordered_map<std::size_t, std::vector<std::size_t>> patchSamplePts;
+                std::unordered_map<std::size_t, std::uint32_t> seen;
+                for (std::size_t i = 0; i < points.size(); ++i) {
+                    const PatchKey k = makePatchKeyWithNormal(points[i], cellNormals.empty() ? nullptr : &cellNormals[i]);
+                    const auto it = patchToId.find(k);
+                    if (it == patchToId.end()) continue;
+                    const std::size_t pid = it->second;
+                    if (patchCands[pid][0] < 0) continue;
+                    const std::uint32_t stride = std::max<std::uint32_t>(1, patchPointCount[pid] / kSamples);
+                    const std::uint32_t n = seen[pid]++;
+                    auto& v = patchSamplePts[pid];
+                    if (n % stride == 0 && v.size() < static_cast<std::size_t>(kSamples)) v.push_back(i);
+                }
+                std::unordered_map<int, std::vector<std::pair<std::size_t, std::size_t>>> camJobs;
+                for (const auto& [pid, pts] : patchSamplePts) {
+                    (void)pts;
+                    for (std::size_t c = 0; c < K; ++c)
+                        if (patchCands[pid][c] >= 0) camJobs[patchCands[pid][c]].emplace_back(pid, c);
+                }
+                for (const auto& [camIdx, jobs] : camJobs) {
+                    const auto& camera = cameras[static_cast<std::size_t>(camIdx)];
+                    QImage image; double sharpness = 0;
+                    if (!cache.get(camera.image, image, sharpness)) continue;
+                    std::vector<float> depths;
+                    loadDepths(camera, depths);
+                    for (const auto& [pid, c] : jobs) {
+                        const auto& pts = patchSamplePts[pid];
+                        for (std::size_t s = 0; s < pts.size(); ++s) {
+                            const auto& point = points[pts[s]];
+                            const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                            ImageProjection p;
+                            if (!projectToImage(image, local, calibration, p)) continue;
+                            if (options.rgbOcclusionCheck &&
+                                !isVisibleInImage(p, depths, image.width(), image.height())) continue;
+                            std::array<std::uint8_t, 3> rgb{};
+                            if (!sampleRgbAt(image, p, rgb)) continue;
+                            const double vig = mapRgbVignetteScale(camera, p, calibration);
+                            const double lum =
+                                0.299 * std::clamp(camera.colorGain[0] * (rgb[0] * vig) + camera.colorBias[0], 0.0, 255.0) +
+                                0.587 * std::clamp(camera.colorGain[1] * (rgb[1] * vig) + camera.colorBias[1], 0.0, 255.0) +
+                                0.114 * std::clamp(camera.colorGain[2] * (rgb[2] * vig) + camera.colorBias[2], 0.0, 255.0);
+                            samples[(pid * K + c) * kSamples + s] = static_cast<std::int16_t>(std::lround(lum * 8.0));
+                            // Local gradient magnitude (Waechter-style GMI): blurred/motion-smeared
+                            // views have weak gradients on the very same 3D text/edges.
+                            const int gx = std::clamp(static_cast<int>(std::lround(p.u)), 1, image.width() - 2);
+                            const int gy = std::clamp(static_cast<int>(std::lround(p.v)), 1, image.height() - 2);
+                            const auto grayAt = [&image](int x, int y) {
+                                const auto* q = image.constScanLine(y) + x * 3;
+                                return 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+                            };
+                            const double ddx = grayAt(gx + 1, gy) - grayAt(gx - 1, gy);
+                            const double ddy = grayAt(gx, gy + 1) - grayAt(gx, gy - 1);
+                            gradSum[pid * K + c] += static_cast<float>(0.5 * std::sqrt(ddx * ddx + ddy * ddy));
+                            gradCnt[pid * K + c] += 1.0f;
+                        }
+                    }
+                }
+            }
+            // Per-patch K x K disagreement matrix (gray levels, DC removed + 25% of DC gap).
+            std::vector<float> patchDiff(nPatches * K * K, -1.0f);
+            for (std::size_t pid = 0; pid < nPatches; ++pid) {
+                for (std::size_t a = 0; a < K; ++a) {
+                    if (patchCands[pid][a] < 0) continue;
+                    patchDiff[(pid * K + a) * K + a] = 0.0f;
+                    for (std::size_t b = a + 1; b < K; ++b) {
+                        if (patchCands[pid][b] < 0) continue;
+                        const std::int16_t* sa = &samples[(pid * K + a) * kSamples];
+                        const std::int16_t* sb = &samples[(pid * K + b) * kSamples];
+                        double ma = 0, mb = 0; int n = 0;
+                        for (int s = 0; s < kSamples; ++s)
+                            if (sa[s] >= 0 && sb[s] >= 0) { ma += sa[s]; mb += sb[s]; ++n; }
+                        if (n < 6) continue;
+                        ma /= n; mb /= n;
+                        double acc = 0;
+                        for (int s = 0; s < kSamples; ++s)
+                            if (sa[s] >= 0 && sb[s] >= 0) acc += std::abs((sa[s] - ma) - (sb[s] - mb));
+                        const float d = static_cast<float>((acc / n + 0.25 * std::abs(ma - mb)) / 8.0);
+                        patchDiff[(pid * K + a) * K + b] = d;
+                        patchDiff[(pid * K + b) * K + a] = d;
+                    }
+                }
+            }
+            samples.clear(); samples.shrink_to_fit();
+            const auto candIndex = [&](std::size_t pid, int cam) -> int {
+                for (std::size_t k = 0; k < K; ++k) if (patchCands[pid][k] == cam) return static_cast<int>(k);
+                return -1;
+            };
+            constexpr double seamBase = 0.35, seamKappa = 4.0, unverifiedDiff = 30.0, wData = 1.6;
+            const auto pairCost = [&](std::size_t p, int a, std::size_t q, int b) -> double {
+                if (a == b) return 0.0;
+                double sum = 0.0; int n = 0;
+                const int pa = candIndex(p, a), pb = candIndex(p, b);
+                if (pa >= 0 && pb >= 0) {
+                    const float d = patchDiff[(p * K + static_cast<std::size_t>(pa)) * K + static_cast<std::size_t>(pb)];
+                    if (d >= 0.0f) { sum += d; ++n; }
+                }
+                const int qa = candIndex(q, a), qb = candIndex(q, b);
+                if (qa >= 0 && qb >= 0) {
+                    const float d = patchDiff[(q * K + static_cast<std::size_t>(qa)) * K + static_cast<std::size_t>(qb)];
+                    if (d >= 0.0f) { sum += d; ++n; }
+                }
+                const double diff = n > 0 ? sum / n : unverifiedDiff;
+                return seamBase * (1.0 + diff / seamKappa);
+            };
+            const auto totalEnergy = [&]() {
+                double e = 0.0;
+                for (std::size_t p = 0; p < nPatches; ++p) {
+                    if (patchCam[p] < 0) continue;
+                    for (const std::size_t q : adj[p])
+                        if (q > p && patchCam[q] >= 0) e += pairCost(p, patchCam[p], q, patchCam[q]);
+                }
+                return e;
+            };
+            // Unary data term: view score + local blur (gradient vs. sharpest candidate) + coverage
+            // + cross-view photometric consensus (penalizes views occluded by unmodeled/glass foreground objects).
+            std::vector<float> unary(nPatches * K, 10.0f);
+            for (std::size_t pid = 0; pid < nPatches; ++pid) {
+                float gBest = 0.0f, cMax = 0.0f;
+                for (std::size_t k = 0; k < K; ++k) cMax = std::max(cMax, gradCnt[pid * K + k]);
+                for (std::size_t k = 0; k < K; ++k) {
+                    if (patchCands[pid][k] < 0 || gradCnt[pid * K + k] < 0.5f * cMax || gradCnt[pid * K + k] < 1.0f) continue;
+                    gBest = std::max(gBest, gradSum[pid * K + k] / gradCnt[pid * K + k]);
+                }
+                std::array<float, kSeamCands> medDiff{};
+                medDiff.fill(-1.0f);
+                float minMed = std::numeric_limits<float>::infinity();
+                int validConsensus = 0;
+                for (std::size_t k = 0; k < K; ++k) {
+                    if (patchCands[pid][k] < 0) continue;
+                    std::vector<float> ds;
+                    for (std::size_t j = 0; j < K; ++j) {
+                        if (j == k || patchCands[pid][j] < 0) continue;
+                        const float d = patchDiff[(pid * K + k) * K + j];
+                        if (d >= 0.0f) ds.push_back(d);
+                    }
+                    if (ds.size() >= 2) {
+                        const auto mid = ds.begin() + static_cast<std::ptrdiff_t>(ds.size() / 2);
+                        std::nth_element(ds.begin(), mid, ds.end());
+                        medDiff[k] = *mid;
+                        minMed = std::min(minMed, *mid);
+                        ++validConsensus;
+                    }
+                }
+                for (std::size_t k = 0; k < K; ++k) {
+                    if (patchCands[pid][k] < 0) continue;
+                    const float cnt = gradCnt[pid * K + k];
+                    const float g = cnt > 0.0f ? gradSum[pid * K + k] / cnt : 0.0f;
+                    const double blur = gBest >= 3.0f ? std::clamp(1.0 - g / gBest, 0.0, 1.0) : 0.0;
+                    const double vis = (cMax > 0.0f && cnt < 0.5f * cMax) ? 0.6 : 0.0;
+                    const double outlier = (validConsensus >= 3 && medDiff[k] >= 0.0f)
+                        ? std::clamp(static_cast<double>(medDiff[k] - minMed - 5.0f) / 14.0, 0.0, 2.5)
+                        : 0.0;
+                    unary[pid * K + k] = static_cast<float>(wData * (0.6 * patchCandData[pid][k] + 1.0 * blur + vis + outlier));
+                }
+            }
+            gradSum.clear(); gradSum.shrink_to_fit(); gradCnt.clear(); gradCnt.shrink_to_fit();
+            const auto unaryOf = [&](std::size_t p, int cam) -> double {
+                const int k = candIndex(p, cam);
+                return k < 0 ? 10.0 : unary[p * K + static_cast<std::size_t>(k)];
+            };
+            const double eBefore = totalEnergy();
+
+            // Graph-cut alpha-expansion (Boykov-Veksler-Zabih) so that whole regions can move to
+            // a sharper camera, which plain ICM cannot do once a large region is established.
+            struct MaxFlow {
+                struct Edge { int to; double cap; };
+                std::vector<Edge> edges;
+                std::vector<std::vector<int>> g;
+                std::vector<int> level, it;
+                explicit MaxFlow(int n) : g(static_cast<std::size_t>(n)), level(static_cast<std::size_t>(n)), it(static_cast<std::size_t>(n)) {}
+                void add(int u, int v, double c, double rc = 0.0) {
+                    g[static_cast<std::size_t>(u)].push_back(static_cast<int>(edges.size())); edges.push_back({v, c});
+                    g[static_cast<std::size_t>(v)].push_back(static_cast<int>(edges.size())); edges.push_back({u, rc});
+                }
+                bool bfs(int s, int t) {
+                    std::fill(level.begin(), level.end(), -1);
+                    std::vector<int> q{s}; level[static_cast<std::size_t>(s)] = 0;
+                    for (std::size_t h = 0; h < q.size(); ++h) {
+                        const int u = q[h];
+                        for (const int e : g[static_cast<std::size_t>(u)]) {
+                            const auto& E = edges[static_cast<std::size_t>(e)];
+                            if (E.cap > 1e-12 && level[static_cast<std::size_t>(E.to)] < 0) {
+                                level[static_cast<std::size_t>(E.to)] = level[static_cast<std::size_t>(u)] + 1;
+                                q.push_back(E.to);
+                            }
+                        }
+                    }
+                    return level[static_cast<std::size_t>(t)] >= 0;
+                }
+                double dfs(int u, int t, double f) {
+                    if (u == t) return f;
+                    for (int& i = it[static_cast<std::size_t>(u)]; i < static_cast<int>(g[static_cast<std::size_t>(u)].size()); ++i) {
+                        const int e = g[static_cast<std::size_t>(u)][static_cast<std::size_t>(i)];
+                        auto& E = edges[static_cast<std::size_t>(e)];
+                        if (E.cap > 1e-12 && level[static_cast<std::size_t>(E.to)] == level[static_cast<std::size_t>(u)] + 1) {
+                            const double d = dfs(E.to, t, std::min(f, E.cap));
+                            if (d > 1e-12) {
+                                E.cap -= d;
+                                edges[static_cast<std::size_t>(e ^ 1)].cap += d;
+                                return d;
+                            }
+                        }
+                    }
+                    return 0.0;
+                }
+                void run(int s, int t) {
+                    while (bfs(s, t)) {
+                        std::fill(it.begin(), it.end(), 0);
+                        while (dfs(s, t, 1e30) > 1e-12) {}
+                    }
+                }
+            };
+            std::unordered_map<int, std::vector<std::size_t>> labelPatches;
+            for (std::size_t p = 0; p < nPatches; ++p) {
+                if (patchCam[p] < 0) continue;
+                for (std::size_t k = 0; k < K; ++k)
+                    if (patchCands[p][k] >= 0) labelPatches[patchCands[p][k]].push_back(p);
+            }
+            std::vector<std::pair<std::size_t, int>> labelOrder;
+            for (const auto& [lab, v] : labelPatches) labelOrder.emplace_back(v.size(), lab);
+            std::sort(labelOrder.begin(), labelOrder.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            std::vector<int> nodeOf(nPatches, -1);
+            std::size_t acceptedMoves = 0;
+            for (int sweep = 0; sweep < 4; ++sweep) {
+                std::size_t sweepChanged = 0;
+                for (const auto& [unusedSize, alpha] : labelOrder) {
+                    (void)unusedSize;
+                    std::vector<std::size_t> nodes;
+                    for (const std::size_t p : labelPatches[alpha])
+                        if (patchCam[p] != alpha) nodes.push_back(p);
+                    if (nodes.empty()) continue;
+                    for (std::size_t i = 0; i < nodes.size(); ++i) nodeOf[nodes[i]] = static_cast<int>(i);
+                    const int n = static_cast<int>(nodes.size());
+                    const int S = n, T = n + 1;
+                    MaxFlow mf(n + 2);
+                    std::vector<double> u0(static_cast<std::size_t>(n), 0.0), u1(static_cast<std::size_t>(n), 0.0);
+                    for (int i = 0; i < n; ++i) {
+                        const std::size_t p = nodes[static_cast<std::size_t>(i)];
+                        const int lp = patchCam[p];
+                        u0[static_cast<std::size_t>(i)] += unaryOf(p, lp);
+                        u1[static_cast<std::size_t>(i)] += unaryOf(p, alpha);
+                        for (const std::size_t q : adj[p]) {
+                            if (patchCam[q] < 0) continue;
+                            const int j = nodeOf[q];
+                            if (j < 0) {
+                                u0[static_cast<std::size_t>(i)] += pairCost(p, lp, q, patchCam[q]);
+                                u1[static_cast<std::size_t>(i)] += pairCost(p, alpha, q, patchCam[q]);
+                            } else if (q > p) {
+                                const int lq = patchCam[q];
+                                double A = pairCost(p, lp, q, lq);
+                                const double B = pairCost(p, lp, q, alpha);
+                                const double C = pairCost(p, alpha, q, lq);
+                                if (A > B + C) A = B + C; // truncate non-submodular term
+                                // E = A + (C-A) x_p + (0-C) x_q + (B+C-A) (1-x_p) x_q
+                                u0[static_cast<std::size_t>(i)] += A;
+                                u1[static_cast<std::size_t>(i)] += C;
+                                u1[static_cast<std::size_t>(j)] += -C;
+                                mf.add(i, j, B + C - A);
+                            }
+                        }
+                    }
+                    for (int i = 0; i < n; ++i) {
+                        const double a0 = u0[static_cast<std::size_t>(i)], a1 = u1[static_cast<std::size_t>(i)];
+                        const double m = std::min(a0, a1);
+                        if (a1 - m > 0.0) mf.add(S, i, a1 - m);   // cut if x=1 (sink side)
+                        if (a0 - m > 0.0) mf.add(i, T, a0 - m);   // cut if x=0 (source side)
+                    }
+                    mf.run(S, T);
+                    mf.bfs(S, T); // residual reachability: level>=0 => source side (keep)
+                    std::vector<std::pair<std::size_t, int>> changes;
+                    for (int i = 0; i < n; ++i)
+                        if (mf.level[static_cast<std::size_t>(i)] < 0) changes.emplace_back(nodes[static_cast<std::size_t>(i)], patchCam[nodes[static_cast<std::size_t>(i)]]);
+                    if (!changes.empty()) {
+                        // Exact local energy check (guards against truncated terms).
+                        const auto localE = [&]() {
+                            double e = 0.0;
+                            for (const auto& [p, unusedOld] : changes) {
+                                (void)unusedOld;
+                                e += unaryOf(p, patchCam[p]);
+                                for (const std::size_t q : adj[p]) {
+                                    if (patchCam[q] < 0) continue;
+                                    const bool qChanged = nodeOf[q] >= 0 && mf.level[static_cast<std::size_t>(nodeOf[q])] < 0;
+                                    if (qChanged && q < p) continue;
+                                    e += pairCost(p, patchCam[p], q, patchCam[q]);
+                                }
+                            }
+                            return e;
+                        };
+                        const double before = localE();
+                        for (const auto& c : changes) patchCam[c.first] = alpha;
+                        const double after = localE();
+                        if (after > before - 1e-9) {
+                            for (const auto& c : changes) patchCam[c.first] = c.second;
+                        } else {
+                            sweepChanged += changes.size();
+                            ++acceptedMoves;
+                        }
+                    }
+                    for (const std::size_t p : nodes) nodeOf[p] = -1;
+                }
+                if (sweepChanged == 0) break;
+            }
+            const double eAfter = totalEnergy();
+            std::cout << "RGB alpha-expansion: " << acceptedMoves << " accepted moves over "
+                      << labelOrder.size() << " candidate cameras" << std::endl;
+            // Rebuild seam list for colour leveling with the final labels.
+            seams.clear();
+            patchSeamLinks.clear();
+            if (options.rgbSeamLeveling) {
+                for (std::size_t p = 0; p < nPatches; ++p) {
+                    if (patchCam[p] < 0) continue;
+                    for (const std::size_t q : adj[p]) {
+                        if (q > p && patchCam[q] >= 0 && patchCam[q] != patchCam[p]) {
+                            const std::size_t sIdx = seams.size();
+                            seams.push_back({p, q});
+                            patchSeamLinks[p].push_back({sIdx, static_cast<std::size_t>(patchCam[q]), 1.0f});
+                            patchSeamLinks[q].push_back({sIdx, static_cast<std::size_t>(patchCam[p]), -1.0f});
+                        }
+                    }
+                }
+            }
+            std::cout << "RGB photo-consistent seam MRF: seam energy " << eBefore << " -> " << eAfter
+                      << ", " << seams.size() << " camera seams" << std::endl;
+            // Re-lock any new winning camera pairs introduced by alpha-expansion.
+            alignSeamGraph();
+        }
+
+        // Pass 2: Sample crisp single-camera RGB per tile + measure exact dual-camera seam jumps.
+        std::vector<std::array<std::vector<float>, 3>> seamDiffs(seams.size());
+        std::vector<fs::path> rawTilePaths(colorGeometry.size());
+        std::vector<fs::path> pidTilePaths(colorGeometry.size());
+        std::vector<std::uint64_t> rawTileCounts(colorGeometry.size(), 0);
+        std::uint64_t parallaxCleanedPoints = 0;
+        for (std::size_t tileId = 0; tileId < colorGeometry.size(); ++tileId) {
+            const auto& tile = colorGeometry[tileId];
+            auto points = DiskVoxelFusion::readChunk(tile.path);
+            if (options.rgbFromLidarGeometry && std::abs(options.mapVoxel - options.lidarMapVoxel) > 1e-7f)
+                points = reduceVoxels(points, options.mapVoxel, true);
+            std::vector<Vec3f> cellNormals;
+            bool hasStoredViews = false;
+            computeTileNormals(points, cellNormals, hasStoredViews);
+            std::vector<std::size_t> ptPatchId(points.size());
+            std::unordered_map<std::size_t, std::vector<std::size_t>> camPoints;
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const PatchKey k = makePatchKeyWithNormal(points[i], cellNormals.empty() ? nullptr : &cellNormals[i]);
+                const std::size_t pid = patchToId.at(k);
+                ptPatchId[i] = pid;
+                if (patchCam[pid] >= 0) camPoints[static_cast<std::size_t>(patchCam[pid])].push_back(i);
+            }
+            std::vector<double> scores(points.size(), -1.0);
+            std::vector<float> winDepths(points.size(), 0.0f);
+            for (const auto& [camIdx, indices] : camPoints) {
+                const auto& camera = cameras[camIdx];
+                QImage image; double sharpness = 0;
+                if (!cache.get(camera.image, image, sharpness))
+                    throw std::runtime_error("cannot decode selected RGB keyframe");
+                std::vector<float> depths;
+                loadDepths(camera, depths);
+                for (const std::size_t i : indices) {
+                    auto& point = points[i];
+                    const Vec3f world(point.x, point.y, point.z);
+                    const Vec3f toward = camera.position - world;
+                    const Vec3f origView(point.vx, point.vy, point.vz);
+                    bool backFacing = false;
+                    const double align = viewAlignment(toward, origView, backFacing);
+                    if (backFacing) continue;
+                    const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                    ImageProjection p;
+                    if (!projectToImage(image, local, calibration, p)) continue;
+                    if (options.rgbOcclusionCheck &&
+                        !isVisibleInImage(p, depths, image.width(), image.height())) continue;
+                    const double score = mapRgbViewScore(camera, p, calibration, align);
+                    if (score <= 0.0) continue;
+                    std::array<std::uint8_t, 3> rgb{};
+                    if (!sampleRgbAt(image, p, rgb)) continue;
+                    const double vig = mapRgbVignetteScale(camera, p, calibration);
+                    scores[i] = score;
+                    winDepths[i] = static_cast<float>(p.depth);
+                    point.r = static_cast<float>(std::clamp(camera.colorGain[0] * (rgb[0] * vig) + camera.colorBias[0], 0.0, 255.0));
+                    point.g = static_cast<float>(std::clamp(camera.colorGain[1] * (rgb[1] * vig) + camera.colorBias[1], 0.0, 255.0));
+                    point.b = static_cast<float>(std::clamp(camera.colorGain[2] * (rgb[2] * vig) + camera.colorBias[2], 0.0, 255.0));
+                    point.sourceImage = camera.sourceImage;
+                    point.weight = static_cast<float>(score);
+                }
+            }
+            // Fallback for locally occluded points whose patch winner could not see them.
+            std::vector<std::size_t> missing;
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                if (scores[i] < 0.0) missing.push_back(i);
+            }
+            if (!missing.empty()) {
+                for (const std::size_t camIdx : tileVisibleCams[tileId]) {
+                    const auto& camera = cameras[camIdx];
+                    QImage image; double sharpness = 0;
+                    if (!cache.get(camera.image, image, sharpness)) continue;
+                    std::vector<float> depths;
+                    loadDepths(camera, depths);
+                    for (const std::size_t i : missing) {
+                        auto& point = points[i];
+                        const Vec3f world(point.x, point.y, point.z);
+                        const Vec3f toward = camera.position - world;
+                        const Vec3f origView(point.vx, point.vy, point.vz);
+                        bool backFacing = false;
+                        double align = viewAlignment(toward, origView, backFacing);
+                        if (backFacing) continue;
+                        if (!cellNormals.empty() && cellNormals[i].squaredNorm() > 0.5f) {
+                            const float tNorm = toward.norm();
+                            if (tNorm > 1e-6f) align = std::clamp(static_cast<double>(std::abs(toward.dot(cellNormals[i])) / tNorm), 0.0, 1.0);
+                        }
+                        const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                        ImageProjection p;
+                        if (!projectToImage(image, local, calibration, p)) continue;
+                        if (options.rgbOcclusionCheck &&
+                            !isVisibleInImage(p, depths, image.width(), image.height())) continue;
+                        const double score = mapRgbViewScore(camera, p, calibration, align);
+                        if (score <= 0.0 || score <= scores[i]) continue;
+                        std::array<std::uint8_t, 3> rgb{};
+                        if (!sampleRgbAt(image, p, rgb)) continue;
+                        const double vig = mapRgbVignetteScale(camera, p, calibration);
+                        scores[i] = score;
+                        winDepths[i] = static_cast<float>(p.depth);
+                        point.r = static_cast<float>(std::clamp(camera.colorGain[0] * (rgb[0] * vig) + camera.colorBias[0], 0.0, 255.0));
+                        point.g = static_cast<float>(std::clamp(camera.colorGain[1] * (rgb[1] * vig) + camera.colorBias[1], 0.0, 255.0));
+                        point.b = static_cast<float>(std::clamp(camera.colorGain[2] * (rgb[2] * vig) + camera.colorBias[2], 0.0, 255.0));
+                        point.sourceImage = camera.sourceImage;
+                        point.weight = static_cast<float>(score);
+                    }
+                }
+            }
+            // Point-level multi-view parallax occluder rejection:
+            // Thin/shiny/glass foreground objects (e.g. metal flagpoles, glass display cases,
+            // cables) often have ZERO LiDAR points so no Z-buffer can block them. Because they
+            // sit in front of the wall/floor, parallax shifts them across spatially separated
+            // cameras: if >=3 baseline-separated views strongly agree on the background color
+            // (consensusMAD < 12) while the winning view disagrees by >24, replace that point
+            // with the best agreeing view. Real surface text has zero parallax and stays untouched.
+            if (tileVisibleCams[tileId].size() >= 4 && !points.empty()) {
+                std::vector<std::size_t> candRefs = tileVisibleCams[tileId];
+                std::sort(candRefs.begin(), candRefs.end(), [&](std::size_t a, std::size_t b) {
+                    const double qa = cameras[a].motionWeight * std::log1p(std::min(std::max(0.0, cameras[a].sharpness), 100.0));
+                    const double qb = cameras[b].motionWeight * std::log1p(std::min(std::max(0.0, cameras[b].sharpness), 100.0));
+                    return qa > qb;
+                });
+                std::vector<std::size_t> refCams;
+                refCams.reserve(18);
+                for (const std::size_t c : candRefs) {
+                    bool farEnough = true;
+                    for (const std::size_t prev : refCams) {
+                        if ((cameras[c].position - cameras[prev].position).squaredNorm() < 0.30f * 0.30f) {
+                            farEnough = false;
+                            break;
+                        }
+                    }
+                    if (farEnough) {
+                        refCams.push_back(c);
+                        if (refCams.size() >= 18) break;
+                    }
+                }
+                if (refCams.size() >= 3) {
+                    constexpr std::size_t kMaxRefObs = 9;
+                    struct RefObs { float r{}, g{}, b{}, sc{}; std::uint32_t src{}; };
+                    std::vector<RefObs> refBuf(points.size() * kMaxRefObs);
+                    std::vector<std::uint8_t> refCnt(points.size(), 0);
+                    for (const std::size_t refIdx : refCams) {
+                        const auto& camera = cameras[refIdx];
+                        QImage image; double sharpness = 0;
+                        if (!cache.get(camera.image, image, sharpness)) continue;
+                        std::vector<float> depths;
+                        loadDepths(camera, depths);
+                        for (std::size_t i = 0; i < points.size(); ++i) {
+                            if (scores[i] < 0.0 || refCnt[i] >= kMaxRefObs) continue;
+                            const int winCam = patchCam[ptPatchId[i]];
+                            if (winCam >= 0 &&
+                                (camera.position - cameras[static_cast<std::size_t>(winCam)].position).squaredNorm() < 0.30f * 0.30f) {
+                                continue;
+                            }
+                            const auto& point = points[i];
+                            const Vec3f world(point.x, point.y, point.z);
+                            const Vec3f toward = camera.position - world;
+                            const Vec3f origView(point.vx, point.vy, point.vz);
+                            bool backFacing = false;
+                            double align = viewAlignment(toward, origView, backFacing);
+                            if (backFacing) continue;
+                            if (!cellNormals.empty() && cellNormals[i].squaredNorm() > 0.5f) {
+                                const float tNorm = toward.norm();
+                                if (tNorm > 1e-6f) align = std::clamp(static_cast<double>(std::abs(toward.dot(cellNormals[i])) / tNorm), 0.0, 1.0);
+                            }
+                            if (align < 0.25) continue;
+                            const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                            ImageProjection p;
+                            if (!projectToImage(image, local, calibration, p)) continue;
+                            // Never let a distant lower-resolution camera outvote a sharp close-up view
+                            // (protects fine surface text from being eroded by far-away blurred frames).
+                            if (winDepths[i] > 0.2f && p.depth > static_cast<double>(winDepths[i]) * 1.45) continue;
+                            const double edge = std::min({p.u, p.v, image.width() - 1.0 - p.u, image.height() - 1.0 - p.v});
+                            if (edge < 14.0) continue;
+                            if (options.rgbOcclusionCheck &&
+                                !isVisibleInImage(p, depths, image.width(), image.height())) continue;
+                            std::array<std::uint8_t, 3> rgb{};
+                            if (!sampleRgbAt(image, p, rgb)) continue;
+                            const double vig = mapRgbVignetteScale(camera, p, calibration);
+                            const double sc = mapRgbViewScore(camera, p, calibration, align);
+                            if (sc <= 0.0) continue;
+                            const std::uint8_t slot = refCnt[i]++;
+                            refBuf[i * kMaxRefObs + slot] = {
+                                static_cast<float>(std::clamp(camera.colorGain[0] * (rgb[0] * vig) + camera.colorBias[0], 0.0, 255.0)),
+                                static_cast<float>(std::clamp(camera.colorGain[1] * (rgb[1] * vig) + camera.colorBias[1], 0.0, 255.0)),
+                                static_cast<float>(std::clamp(camera.colorGain[2] * (rgb[2] * vig) + camera.colorBias[2], 0.0, 255.0)),
+                                static_cast<float>(sc),
+                                camera.sourceImage
+                            };
+                        }
+                    }
+                    auto smallMedian = [](float* arr, int n) -> float {
+                        std::sort(arr, arr + n);
+                        return arr[n / 2];
+                    };
+                    for (std::size_t i = 0; i < points.size(); ++i) {
+                        const int cnt = refCnt[i];
+                        if (cnt < 3) continue;
+                        const RefObs* obs = &refBuf[i * kMaxRefObs];
+                        float rs[kMaxRefObs], gs[kMaxRefObs], bs[kMaxRefObs];
+                        for (int k = 0; k < cnt; ++k) { rs[k] = obs[k].r; gs[k] = obs[k].g; bs[k] = obs[k].b; }
+                        const float mr = smallMedian(rs, cnt);
+                        const float mg = smallMedian(gs, cnt);
+                        const float mb = smallMedian(bs, cnt);
+                        float devs[kMaxRefObs];
+                        for (int k = 0; k < cnt; ++k) {
+                            devs[k] = std::max({std::abs(obs[k].r - mr), std::abs(obs[k].g - mg), std::abs(obs[k].b - mb)});
+                        }
+                        const float consensusMAD = smallMedian(devs, cnt);
+                        if (consensusMAD >= 11.0f) continue;
+                        auto& pt = points[i];
+                        const float ownDiff = std::max({std::abs(pt.r - mr), std::abs(pt.g - mg), std::abs(pt.b - mb)});
+                        if (ownDiff <= 22.0f) continue;
+                        int bestK = -1;
+                        float bestSc = -1.0f;
+                        for (int k = 0; k < cnt; ++k) {
+                            const float d = std::max({std::abs(obs[k].r - mr), std::abs(obs[k].g - mg), std::abs(obs[k].b - mb)});
+                            if (d <= 16.0f && obs[k].sc > bestSc) {
+                                bestSc = obs[k].sc;
+                                bestK = k;
+                            }
+                        }
+                        if (bestK >= 0) {
+                            pt.r = obs[bestK].r;
+                            pt.g = obs[bestK].g;
+                            pt.b = obs[bestK].b;
+                            pt.sourceImage = obs[bestK].src;
+                            ++parallaxCleanedPoints;
+                        }
+                    }
+                }
+            }
+            // Measure dual-camera same-point seam color differences for seam-leveling.
+            if (options.rgbSeamLeveling && !seams.empty()) {
+                struct SeamQuery { std::size_t ptIdx{}; std::size_t seamIdx{}; float sign{}; };
+                std::unordered_map<std::size_t, std::vector<SeamQuery>> partnerQueries;
+                for (std::size_t i = 0; i < points.size(); ++i) {
+                    if (scores[i] < 0.0) continue;
+                    const auto lit = patchSeamLinks.find(ptPatchId[i]);
+                    if (lit == patchSeamLinks.end()) continue;
+                    for (const auto& link : lit->second) {
+                        if (seamDiffs[link.seamIdx][0].size() >= 64) continue;
+                        partnerQueries[link.partnerCam].push_back({i, link.seamIdx, link.sign});
+                    }
+                }
+                for (const auto& [partnerCam, queries] : partnerQueries) {
+                    const auto& camera = cameras[partnerCam];
+                    QImage image; double sharpness = 0;
+                    if (!cache.get(camera.image, image, sharpness)) continue;
+                    std::vector<float> depths;
+                    loadDepths(camera, depths);
+                    for (const auto& q : queries) {
+                        if (seamDiffs[q.seamIdx][0].size() >= 64) continue;
+                        const auto& point = points[q.ptIdx];
+                        const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                        ImageProjection p;
+                        if (!projectToImage(image, local, calibration, p)) continue;
+                        if (options.rgbOcclusionCheck &&
+                            !isVisibleInImage(p, depths, image.width(), image.height())) continue;
+                        std::array<std::uint8_t, 3> rgb{};
+                        if (!sampleRgbAt(image, p, rgb)) continue;
+                        const double vig = mapRgbVignetteScale(camera, p, calibration);
+                        const float pr[3] = {
+                            static_cast<float>(std::clamp(camera.colorGain[0] * (rgb[0] * vig) + camera.colorBias[0], 0.0, 255.0)),
+                            static_cast<float>(std::clamp(camera.colorGain[1] * (rgb[1] * vig) + camera.colorBias[1], 0.0, 255.0)),
+                            static_cast<float>(std::clamp(camera.colorGain[2] * (rgb[2] * vig) + camera.colorBias[2], 0.0, 255.0))
+                        };
+                        const float own[3] = {point.r, point.g, point.b};
+                        for (int c = 0; c < 3; ++c) {
+                            seamDiffs[q.seamIdx][c].push_back(q.sign * (pr[c] - own[c]));
+                        }
+                    }
+                }
+            }
+            std::vector<WeightedPoint> colored;
+            std::vector<std::uint32_t> coloredPids;
+            colored.reserve(points.size());
+            coloredPids.reserve(points.size());
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                if (scores[i] < 0.0) { ++stats.mapReprojectionUnseen; continue; }
+                colored.push_back(points[i]);
+                coloredPids.push_back(static_cast<std::uint32_t>(ptPatchId[i]));
+                ++stats.sourceImagePoints[points[i].sourceImage];
+            }
+            rawTilePaths[tileId] = scratch / ("raw_reproj_" + std::to_string(tileId) + ".vxf");
+            pidTilePaths[tileId] = scratch / ("raw_reproj_pid_" + std::to_string(tileId) + ".bin");
+            DiskVoxelFusion::writeStandaloneChunk(rawTilePaths[tileId], colored);
+            rawTileCounts[tileId] = static_cast<std::uint64_t>(colored.size());
+            if (options.rgbSeamLeveling && !seams.empty()) {
+                std::ofstream pidOut(pidTilePaths[tileId], std::ios::binary | std::ios::trunc);
+                if (!coloredPids.empty()) {
+                    pidOut.write(reinterpret_cast<const char*>(coloredPids.data()),
+                                 static_cast<std::streamsize>(coloredPids.size() * sizeof(std::uint32_t)));
+                }
+            }
+            if (tileId == 0 || (tileId + 1) % 25 == 0 || tileId + 1 == colorGeometry.size())
+                std::cout << "RGB single-view sampling tile " << tileId + 1 << '/' << colorGeometry.size() << std::endl;
+        }
+        if (parallaxCleanedPoints > 0) {
+            std::cout << "RGB multi-view parallax occluder filter: cleaned " << parallaxCleanedPoints
+                      << " unmodeled-foreground points" << std::endl;
+        }
+
+        // Global 3D Patch Laplacian Seam-Leveling Solve (zero-mean, zero blur!).
+        std::vector<std::array<double, 3>> deltaPatch(nPatches, {0.0, 0.0, 0.0});
+        bool leveled = false;
+        if (options.rgbSeamLeveling && !seams.empty() && nPatches > 0) {
+            std::vector<Eigen::Triplet<double>> triplets;
+            triplets.reserve(nPatches * 8 + seams.size() * 4);
+            std::array<Eigen::VectorXd, 3> rhs = {
+                Eigen::VectorXd::Zero(static_cast<Eigen::Index>(nPatches)),
+                Eigen::VectorXd::Zero(static_cast<Eigen::Index>(nPatches)),
+                Eigen::VectorXd::Zero(static_cast<Eigen::Index>(nPatches))
+            };
+            constexpr double wSmooth = 1.0;
+            for (std::size_t p = 0; p < nPatches; ++p) {
+                if (patchCam[p] < 0) continue;
+                for (const std::size_t q : adj[p]) {
+                    if (q > p && patchCam[q] == patchCam[p]) {
+                        const int pi = static_cast<int>(p), qi = static_cast<int>(q);
+                        triplets.emplace_back(pi, pi, wSmooth);
+                        triplets.emplace_back(qi, qi, wSmooth);
+                        triplets.emplace_back(pi, qi, -wSmooth);
+                        triplets.emplace_back(qi, pi, -wSmooth);
+                    }
+                }
+            }
+            std::size_t measuredSeams = 0;
+            constexpr double wSeam = 12.0;
+            for (std::size_t s = 0; s < seams.size(); ++s) {
+                if (seamDiffs[s][0].size() < 5) continue;
+                ++measuredSeams;
+                const int pi = static_cast<int>(seams[s].p), qi = static_cast<int>(seams[s].q);
+                triplets.emplace_back(pi, pi, wSeam);
+                triplets.emplace_back(qi, qi, wSeam);
+                triplets.emplace_back(pi, qi, -wSeam);
+                triplets.emplace_back(qi, pi, -wSeam);
+                for (int c = 0; c < 3; ++c) {
+                    auto& vec = seamDiffs[s][c];
+                    const auto mid = vec.begin() + static_cast<std::ptrdiff_t>(vec.size() / 2);
+                    std::nth_element(vec.begin(), mid, vec.end());
+                    const double delta = std::clamp(static_cast<double>(*mid), -80.0, 80.0);
+                    rhs[c][pi] += wSeam * delta;
+                    rhs[c][qi] -= wSeam * delta;
+                }
+            }
+            constexpr double lam0 = 0.02;
+            for (std::size_t p = 0; p < nPatches; ++p) {
+                triplets.emplace_back(static_cast<int>(p), static_cast<int>(p), lam0);
+            }
+            if (measuredSeams > 0) {
+                Eigen::SparseMatrix<double> L(static_cast<Eigen::Index>(nPatches), static_cast<Eigen::Index>(nPatches));
+                L.setFromTriplets(triplets.begin(), triplets.end());
+                Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+                solver.compute(L);
+                if (solver.info() == Eigen::Success) {
+                    for (int c = 0; c < 3; ++c) {
+                        Eigen::VectorXd sol = solver.solve(rhs[c]);
+                        if (solver.info() != Eigen::Success || !sol.allFinite()) continue;
+                        double sum = 0.0; std::size_t activeCount = 0;
+                        for (std::size_t p = 0; p < nPatches; ++p) {
+                            if (patchCam[p] >= 0) { sum += sol[static_cast<Eigen::Index>(p)]; ++activeCount; }
+                        }
+                        const double mean = activeCount > 0 ? sum / static_cast<double>(activeCount) : 0.0;
+                        for (std::size_t p = 0; p < nPatches; ++p) {
+                            if (patchCam[p] >= 0) {
+                                deltaPatch[p][c] = std::clamp(sol[static_cast<Eigen::Index>(p)] - mean, -65.0, 65.0);
+                            }
+                        }
+                    }
+                    leveled = true;
+                    std::cout << "RGB 3D Laplacian seam-leveling: solved across " << measuredSeams
+                              << '/' << seams.size() << " dual-view seams" << std::endl;
+                }
+            }
+        }
+
+        // Pass 3: Apply trilinearly interpolated same-camera low-frequency offset & publish.
+        const bool debugLabels = std::getenv("OFFLINE_RGB_DEBUG_LABELS") != nullptr;
+        std::vector<DiskVoxelFusion::SpatialChunk> labelTiles;
+        std::uint64_t labelCount = 0;
+        for (std::size_t tileId = 0; tileId < colorGeometry.size(); ++tileId) {
+            const auto& tile = colorGeometry[tileId];
+            if (!leveled) {
+                coloredTiles.push_back({tile.key, rawTilePaths[tileId], rawTileCounts[tileId]});
+                stats.afterSurface += rawTileCounts[tileId];
+                std::error_code ec;
+                fs::remove(pidTilePaths[tileId], ec);
+                continue;
+            }
+            auto colored = DiskVoxelFusion::readChunk(rawTilePaths[tileId]);
+            std::vector<std::uint32_t> coloredPids(colored.size());
+            if (!colored.empty()) {
+                std::ifstream pidIn(pidTilePaths[tileId], std::ios::binary);
+                pidIn.read(reinterpret_cast<char*>(coloredPids.data()),
+                           static_cast<std::streamsize>(coloredPids.size() * sizeof(std::uint32_t)));
+            }
+            for (std::size_t i = 0; i < colored.size(); ++i) {
+                auto& pt = colored[i];
+                const std::size_t pid = coloredPids[i];
+                const PatchKey& pk = idToPatch[pid];
+                const int cam = patchCam[pid];
+                double d[3] = {0.0, 0.0, 0.0};
+                double wSum = 0.0;
+                if (cam >= 0) {
+                    for (int dx = -1; dx <= 1; ++dx)
+                        for (int dy = -1; dy <= 1; ++dy)
+                            for (int dz = -1; dz <= 1; ++dz) {
+                                const auto it = patchToId.find({pk.x + dx, pk.y + dy, pk.z + dz, pk.dir});
+                                if (it == patchToId.end() || patchCam[it->second] != cam || !normalsCompatible(pid, it->second)) continue;
+                                const double cx = (static_cast<double>(pk.x + dx) + 0.5) * patchSize;
+                                const double cy = (static_cast<double>(pk.y + dy) + 0.5) * patchSize;
+                                const double cz = (static_cast<double>(pk.z + dz) + 0.5) * patchSize;
+                                const double wx = std::max(0.0, 1.0 - std::abs(pt.x - cx) / patchSize);
+                                const double wy = std::max(0.0, 1.0 - std::abs(pt.y - cy) / patchSize);
+                                const double wz = std::max(0.0, 1.0 - std::abs(pt.z - cz) / patchSize);
+                                const double w = wx * wy * wz;
+                                if (w <= 0.0) continue;
+                                const auto& dp = deltaPatch[it->second];
+                                d[0] += w * dp[0]; d[1] += w * dp[1]; d[2] += w * dp[2];
+                                wSum += w;
+                            }
+                }
+                if (wSum > 1e-8) {
+                    d[0] /= wSum; d[1] /= wSum; d[2] /= wSum;
+                } else {
+                    d[0] = deltaPatch[pid][0]; d[1] = deltaPatch[pid][1]; d[2] = deltaPatch[pid][2];
+                }
+                pt.r = static_cast<float>(std::clamp(static_cast<double>(pt.r) + d[0], 0.0, 255.0));
+                pt.g = static_cast<float>(std::clamp(static_cast<double>(pt.g) + d[1], 0.0, 255.0));
+                pt.b = static_cast<float>(std::clamp(static_cast<double>(pt.b) + d[2], 0.0, 255.0));
+            }
+            const fs::path finalPath = scratch / ("reprojected_" + std::to_string(tileId) + ".vxf");
+            DiskVoxelFusion::writeStandaloneChunk(finalPath, colored);
+            coloredTiles.push_back({tile.key, finalPath, static_cast<std::uint64_t>(colored.size())});
+            stats.afterSurface += colored.size();
+            if (debugLabels) {
+                auto lab = colored;
+                for (std::size_t i = 0; i < lab.size(); ++i) {
+                    const int cam = patchCam[coloredPids[i]];
+                    const std::uint32_t h = static_cast<std::uint32_t>(cam + 1) * 2654435761u;
+                    lab[i].r = static_cast<float>(40 + (h & 0xff) % 200);
+                    lab[i].g = static_cast<float>(40 + ((h >> 8) & 0xff) % 200);
+                    lab[i].b = static_cast<float>(40 + ((h >> 16) & 0xff) % 200);
+                }
+                const fs::path labPath = scratch / ("labels_" + std::to_string(tileId) + ".vxf");
+                DiskVoxelFusion::writeStandaloneChunk(labPath, lab);
+                labelTiles.push_back({tile.key, labPath, static_cast<std::uint64_t>(lab.size())});
+                labelCount += lab.size();
+            }
+            std::error_code ec;
+            fs::remove(rawTilePaths[tileId], ec);
+            fs::remove(pidTilePaths[tileId], ec);
+        }
+        writePlyChunksAtomic(options.output, coloredTiles, stats.afterSurface, options.exportNormals, options.normalRadius);
+        if (debugLabels && !labelTiles.empty()) {
+            fs::path labOut = options.output;
+            labOut.replace_filename(options.output.stem().string() + "_labels.ply");
+            writePlyChunksAtomic(labOut, labelTiles, labelCount, false, options.normalRadius);
+            for (const auto& t : labelTiles) fs::remove(t.path);
+        }
+        for (const auto& tile : coloredTiles) fs::remove(tile.path);
+        for (const auto& camera : cameras) fs::remove(camera.depth);
+        std::cout << "final-map RGB reprojection: " << stats.afterSurface << " colored; "
+                  << stats.mapReprojectionUnseen << " without a visible colour view; "
+                  << stats.mapReprojectionOccludedTests << " occluded projections rejected" << std::endl;
+        return;
+    }
+
     for(std::size_t tileId=0;tileId<colorGeometry.size();++tileId) {
         const auto& tile=colorGeometry[tileId];auto points=DiskVoxelFusion::readChunk(tile.path);
         if(options.rgbFromLidarGeometry && std::abs(options.mapVoxel-options.lidarMapVoxel)>1e-7f)
             points=reduceVoxels(points,options.mapVoxel,true);
-        std::vector<double> scores(points.size(),-1.0);
-        std::vector<std::uint32_t> pairedImages;
-        if(options.rgbDirectColor) {
-            pairedImages.reserve(points.size());
-            for(const auto& point:points) pairedImages.push_back(point.sourceImage);
-        }
-        stats.mapReprojectionCandidates+=points.size();
-        for(const auto& camera:cameras) {
-            if(!rgbCameraSeesTile(camera,tile.key,options.denoiseTileSize,calibration)) continue;
-            QImage image;double sharpness=0;
-            if(!cache.get(camera.image,image,sharpness)) throw std::runtime_error("cannot decode selected RGB keyframe");
-            std::vector<float> depths;
-            if(options.rgbOcclusionCheck) {
-                depths.resize(static_cast<std::size_t>(image.width()*image.height()));
-                std::ifstream depthFile(camera.depth,std::ios::binary);
-                depthFile.read(reinterpret_cast<char*>(depths.data()),static_cast<std::streamsize>(depths.size()*sizeof(float)));
-                if(!depthFile) throw std::runtime_error("cannot read accumulated visibility buffer");
+        // When recoloring from an external PLY without stored observation views,
+        // estimate unsigned local surface normals on 0.08 m cells so grazing
+        // floor/wall angles are still properly downweighted.
+        std::vector<Vec3f> cellNormals;
+        bool hasStoredViews = false;
+        for (std::size_t i = 0; i < std::min<std::size_t>(points.size(), 256); ++i) {
+            if (Vec3f(points[i].vx, points[i].vy, points[i].vz).squaredNorm() > 0.04f) {
+                hasStoredViews = true;
+                break;
             }
-            for(std::size_t i=0;i<points.size();++i) {
-                auto& point=points[i];
-                if(options.rgbDirectColor && scores[i]>=2.) continue;
-                if(options.rgbDirectColor && scores[i]>=1. && camera.sourceImage!=pairedImages[i]) continue;
-                const Vec3f world(point.x,point.y,point.z);
-                const Vec3f toward=camera.position-world;
-                const Vec3f originalView(point.vx,point.vy,point.vz);
-                if(!options.rgbDirectColor && originalView.norm()>.2f && toward.normalized().dot(originalView.normalized())<.0f) continue;
-                const Vec3f local=(camera.lidarFromWorld*Eigen::Vector4f(point.x,point.y,point.z,1)).head<3>();
-                ImageProjection p;
-                if(!projectToImage(image,local,calibration,p)) continue;
-                if(options.rgbOcclusionCheck && !isVisibleInImage(p,depths,image.width(),image.height())) {
-                    ++stats.mapReprojectionOccludedTests;continue;
+        }
+        if (!hasStoredViews && !options.rgbDirectColor) {
+            struct CellAcc {
+                int count{};
+                Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+                Eigen::Matrix3d second = Eigen::Matrix3d::Zero();
+            };
+            constexpr double normalCell = 0.08;
+            std::unordered_map<VoxelKey, CellAcc, VoxelHash> accs;
+            std::vector<VoxelKey> keys(points.size());
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const VoxelKey k{static_cast<std::int64_t>(std::floor(points[i].x / normalCell)),
+                                 static_cast<std::int64_t>(std::floor(points[i].y / normalCell)),
+                                 static_cast<std::int64_t>(std::floor(points[i].z / normalCell))};
+                keys[i] = k;
+                auto& a = accs[k];
+                const Eigen::Vector3d p(points[i].x, points[i].y, points[i].z);
+                ++a.count;
+                a.mean += p;
+                a.second += p * p.transpose();
+            }
+            std::unordered_map<VoxelKey, Vec3f, VoxelHash> normals;
+            normals.reserve(accs.size());
+            for (const auto& [k, a] : accs) {
+                if (a.count < 5) continue;
+                const Eigen::Vector3d m = a.mean / a.count;
+                const Eigen::Matrix3d cov = a.second / a.count - m * m.transpose();
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
+                if (es.info() == Eigen::Success && es.eigenvalues()[2] > 1e-6 &&
+                    es.eigenvalues()[0] < 0.25 * es.eigenvalues()[1]) {
+                    normals.emplace(k, es.eigenvectors().col(0).normalized().cast<float>());
                 }
-                // Use the original time-paired image, or the first projecting
-                // image if that image has no valid pixel here. No colour blend,
-                // local quality ranking, pose polish or exposure transfer.
-                const double score=options.rgbDirectColor ?
-                    (camera.sourceImage==pairedImages[i] ? 2. : 1.) : mapRgbViewScore(camera,p,calibration);
-                if(score<=scores[i]) continue;
-                std::array<std::uint8_t,3> rgb{};
-                if(!sampleRgbAt(image,p,rgb)) continue;
-                scores[i]=score;
-                point.r=options.rgbDirectColor ? rgb[0] : static_cast<float>(std::clamp(camera.gain*rgb[0]+camera.bias,0.,255.));
-                point.g=options.rgbDirectColor ? rgb[1] : static_cast<float>(std::clamp(camera.gain*rgb[1]+camera.bias,0.,255.));
-                point.b=options.rgbDirectColor ? rgb[2] : static_cast<float>(std::clamp(camera.gain*rgb[2]+camera.bias,0.,255.));
-                point.sourceImage=camera.sourceImage;point.weight=static_cast<float>(score);
+            }
+            cellNormals.assign(points.size(), Vec3f::Zero());
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const auto it = normals.find(keys[i]);
+                if (it != normals.end()) cellNormals[i] = it->second;
+            }
+        }
+        const auto effectiveAlignment = [&](std::size_t i, const Vec3f& toward,
+                                            const Vec3f& originalView, bool& backFacing) -> double {
+            const double align = viewAlignment(toward, originalView, backFacing);
+            if (!cellNormals.empty() && !backFacing) {
+                const Vec3f& n = cellNormals[i];
+                if (n.squaredNorm() > 0.5f) {
+                    const float tNorm = toward.norm();
+                    if (tNorm > 1e-6f) {
+                        return std::clamp(static_cast<double>(std::abs(toward.dot(n)) / tNorm), 0.0, 1.0);
+                    }
+                }
+            }
+            return align;
+        };
+        std::vector<double> scores(points.size(),-1.0);
+        stats.mapReprojectionCandidates+=points.size();
+        if (!options.rgbDirectColor && options.rgbMultiViewBlend) {
+            struct TopObs {
+                double score{-1.0};
+                float r{}, g{}, b{};
+                std::uint32_t sourceImage{};
+            };
+            constexpr int kTopK = 4;
+            std::vector<std::array<TopObs, kTopK>> topK(points.size());
+            std::vector<int> topCount(points.size(), 0);
+            for (const auto& camera : cameras) {
+                if (!rgbCameraSeesTile(camera, tile.key, options.denoiseTileSize, calibration)) continue;
+                QImage image; double sharpness = 0;
+                if (!cache.get(camera.image, image, sharpness))
+                    throw std::runtime_error("cannot decode selected RGB keyframe");
+                std::vector<float> depths;
+                loadDepths(camera, depths);
+                for (std::size_t i = 0; i < points.size(); ++i) {
+                    const auto& point = points[i];
+                    const Vec3f world(point.x, point.y, point.z);
+                    const Vec3f toward = camera.position - world;
+                    const Vec3f originalView(point.vx, point.vy, point.vz);
+                    bool backFacing = false;
+                    const double align = effectiveAlignment(i, toward, originalView, backFacing);
+                    if (backFacing) continue;
+                    const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                    ImageProjection p;
+                    if (!projectToImage(image, local, calibration, p)) continue;
+                    if (options.rgbOcclusionCheck &&
+                        !isVisibleInImage(p, depths, image.width(), image.height())) {
+                        ++stats.mapReprojectionOccludedTests;
+                        continue;
+                    }
+                    const double score = mapRgbViewScore(camera, p, calibration, align);
+                    if (score <= 0.0) continue;
+                    auto& arr = topK[i];
+                    int& cnt = topCount[i];
+                    if (cnt == kTopK && score <= arr[kTopK - 1].score) continue;
+                    std::array<std::uint8_t, 3> rgb{};
+                    if (!sampleRgbAt(image, p, rgb)) continue;
+                    TopObs obs{
+                        score,
+                        static_cast<float>(std::clamp(camera.colorGain[0] * rgb[0] + camera.colorBias[0], 0.0, 255.0)),
+                        static_cast<float>(std::clamp(camera.colorGain[1] * rgb[1] + camera.colorBias[1], 0.0, 255.0)),
+                        static_cast<float>(std::clamp(camera.colorGain[2] * rgb[2] + camera.colorBias[2], 0.0, 255.0)),
+                        camera.sourceImage
+                    };
+                    int pos = cnt < kTopK ? cnt++ : kTopK - 1;
+                    while (pos > 0 && obs.score > arr[pos - 1].score) {
+                        arr[pos] = arr[pos - 1];
+                        --pos;
+                    }
+                    arr[pos] = obs;
+                }
+            }
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const int cnt = topCount[i];
+                if (cnt <= 0) continue;
+                const auto& arr = topK[i];
+                const auto& best = arr[0];
+                double sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0;
+                for (int k = 0; k < cnt; ++k) {
+                    const auto& o = arr[k];
+                    if (k > 0) {
+                        if (o.score < 0.45 * best.score) break;
+                        const float maxDiff = std::max({std::abs(o.r - best.r),
+                                                        std::abs(o.g - best.g),
+                                                        std::abs(o.b - best.b)});
+                        if (maxDiff > 55.0f) continue; // reject specular/glare outliers
+                    }
+                    const double ratio = o.score / best.score;
+                    const double w = ratio * ratio * ratio * ratio; // sharp power-4 blend
+                    sr += w * o.r; sg += w * o.g; sb += w * o.b; sw += w;
+                }
+                if (sw > 0.0) {
+                    scores[i] = best.score;
+                    points[i].r = static_cast<float>(std::clamp(sr / sw, 0.0, 255.0));
+                    points[i].g = static_cast<float>(std::clamp(sg / sw, 0.0, 255.0));
+                    points[i].b = static_cast<float>(std::clamp(sb / sw, 0.0, 255.0));
+                    points[i].sourceImage = best.sourceImage;
+                    points[i].weight = static_cast<float>(best.score);
+                }
+            }
+        } else if (!options.rgbDirectColor && options.rgbPatchConsistency) {
+            std::vector<PatchKey> pointPatches(points.size());
+            for (std::size_t i = 0; i < points.size(); ++i) pointPatches[i] = makePatchKey(points[i]);
+            std::unordered_map<PatchKey, std::unordered_map<std::size_t, double>, PatchHash> patchScores;
+            std::vector<int> fallbackCam(points.size(), -1);
+            std::vector<double> fallbackScore(points.size(), -1.0);
+            for (std::size_t camIdx = 0; camIdx < cameras.size(); ++camIdx) {
+                const auto& camera = cameras[camIdx];
+                if (!rgbCameraSeesTile(camera, tile.key, options.denoiseTileSize, calibration)) continue;
+                std::vector<float> depths;
+                loadDepths(camera, depths);
+                for (std::size_t i = 0; i < points.size(); ++i) {
+                    const auto& point = points[i];
+                    const Vec3f world(point.x, point.y, point.z);
+                    const Vec3f toward = camera.position - world;
+                    const Vec3f originalView(point.vx, point.vy, point.vz);
+                    bool backFacing = false;
+                    const double align = viewAlignment(toward, originalView, backFacing);
+                    if (backFacing) continue;
+                    const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                    ImageProjection p;
+                    if (!projectToImage(dimensions, local, calibration, p)) continue;
+                    if (options.rgbOcclusionCheck &&
+                        !isVisibleInImage(p, depths, calibration.imageWidth, calibration.imageHeight)) {
+                        ++stats.mapReprojectionOccludedTests;
+                        continue;
+                    }
+                    const double score = mapRgbViewScore(camera, p, calibration, align);
+                    if (score <= 0.0) continue;
+                    patchScores[pointPatches[i]][camIdx] += score;
+                    if (score > fallbackScore[i]) {
+                        fallbackScore[i] = score;
+                        fallbackCam[i] = static_cast<int>(camIdx);
+                    }
+                }
+            }
+            std::unordered_map<PatchKey, std::size_t, PatchHash> patchWinner;
+            patchWinner.reserve(patchScores.size());
+            for (const auto& [key, camMap] : patchScores) {
+                std::size_t bestCam = 0;
+                double bestSum = -1.0;
+                for (const auto& [camIdx, sum] : camMap) {
+                    if (sum > bestSum || (sum == bestSum && camIdx < bestCam)) {
+                        bestSum = sum;
+                        bestCam = camIdx;
+                    }
+                }
+                if (bestSum > 0.0) patchWinner.emplace(key, bestCam);
+            }
+            std::unordered_map<std::size_t, std::vector<std::size_t>> winnerPoints;
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const auto it = patchWinner.find(pointPatches[i]);
+                if (it != patchWinner.end()) winnerPoints[it->second].push_back(i);
+            }
+            const auto applyCameraToPoints = [&](std::size_t camIdx, const std::vector<std::size_t>& indices) {
+                if (indices.empty()) return;
+                const auto& camera = cameras[camIdx];
+                QImage image; double sharpness = 0;
+                if (!cache.get(camera.image, image, sharpness))
+                    throw std::runtime_error("cannot decode selected RGB keyframe");
+                std::vector<float> depths;
+                loadDepths(camera, depths);
+                for (const std::size_t i : indices) {
+                    if (scores[i] >= 0.0) continue;
+                    auto& point = points[i];
+                    const Vec3f world(point.x, point.y, point.z);
+                    const Vec3f toward = camera.position - world;
+                    const Vec3f originalView(point.vx, point.vy, point.vz);
+                    bool backFacing = false;
+                    const double align = viewAlignment(toward, originalView, backFacing);
+                    if (backFacing) continue;
+                    const Vec3f local = (camera.lidarFromWorld * Eigen::Vector4f(point.x, point.y, point.z, 1)).head<3>();
+                    ImageProjection p;
+                    if (!projectToImage(image, local, calibration, p)) continue;
+                    if (options.rgbOcclusionCheck &&
+                        !isVisibleInImage(p, depths, image.width(), image.height())) continue;
+                    const double score = mapRgbViewScore(camera, p, calibration, align);
+                    if (score <= 0.0) continue;
+                    std::array<std::uint8_t, 3> rgb{};
+                    if (!sampleRgbAt(image, p, rgb)) continue;
+                    scores[i] = score;
+                    point.r = static_cast<float>(std::clamp(camera.colorGain[0] * rgb[0] + camera.colorBias[0], 0., 255.));
+                    point.g = static_cast<float>(std::clamp(camera.colorGain[1] * rgb[1] + camera.colorBias[1], 0., 255.));
+                    point.b = static_cast<float>(std::clamp(camera.colorGain[2] * rgb[2] + camera.colorBias[2], 0., 255.));
+                    point.sourceImage = camera.sourceImage;
+                    point.weight = static_cast<float>(score);
+                }
+            };
+            for (const auto& [camIdx, indices] : winnerPoints) applyCameraToPoints(camIdx, indices);
+            std::unordered_map<std::size_t, std::vector<std::size_t>> fallbackGroups;
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                if (scores[i] < 0.0 && fallbackCam[i] >= 0) {
+                    fallbackGroups[static_cast<std::size_t>(fallbackCam[i])].push_back(i);
+                }
+            }
+            for (const auto& [camIdx, indices] : fallbackGroups) applyCameraToPoints(camIdx, indices);
+        } else {
+            std::vector<std::uint32_t> pairedImages;
+            if(options.rgbDirectColor) {
+                pairedImages.reserve(points.size());
+                for(const auto& point:points) pairedImages.push_back(point.sourceImage);
+            }
+            for(const auto& camera:cameras) {
+                if(!rgbCameraSeesTile(camera,tile.key,options.denoiseTileSize,calibration)) continue;
+                QImage image;double sharpness=0;
+                if(!cache.get(camera.image,image,sharpness)) throw std::runtime_error("cannot decode selected RGB keyframe");
+                std::vector<float> depths;
+                loadDepths(camera, depths);
+                for(std::size_t i=0;i<points.size();++i) {
+                    auto& point=points[i];
+                    if(options.rgbDirectColor && scores[i]>=2.) continue;
+                    const Vec3f world(point.x,point.y,point.z);
+                    const Vec3f toward=camera.position-world;
+                    const Vec3f originalView(point.vx,point.vy,point.vz);
+                    bool backFacing = false;
+                    const double align = viewAlignment(toward, originalView, backFacing);
+                    if(!options.rgbDirectColor && backFacing) continue;
+                    const Vec3f local=(camera.lidarFromWorld*Eigen::Vector4f(point.x,point.y,point.z,1)).head<3>();
+                    ImageProjection p;
+                    if(!projectToImage(image,local,calibration,p)) continue;
+                    if(options.rgbOcclusionCheck && !isVisibleInImage(p,depths,image.width(),image.height())) {
+                        ++stats.mapReprojectionOccludedTests;continue;
+                    }
+                    // Keep a valid per-point pairing. Otherwise compare compatible
+                    // viewpoints rather than allowing image iteration order to win.
+                    const double score=options.rgbDirectColor ?
+                        (camera.sourceImage==pairedImages[i] ? 2. : directRgbFallbackScore(p,calibration,toward,originalView)) :
+                        mapRgbViewScore(camera,p,calibration,align);
+                    if(score<=0) continue;
+                    if(score<=scores[i]) continue;
+                    std::array<std::uint8_t,3> rgb{};
+                    if(!sampleRgbAt(image,p,rgb)) continue;
+                    scores[i]=score;
+                    point.r=options.rgbDirectColor ? rgb[0] : static_cast<float>(std::clamp(camera.colorGain[0]*rgb[0]+camera.colorBias[0],0.,255.));
+                    point.g=options.rgbDirectColor ? rgb[1] : static_cast<float>(std::clamp(camera.colorGain[1]*rgb[1]+camera.colorBias[1],0.,255.));
+                    point.b=options.rgbDirectColor ? rgb[2] : static_cast<float>(std::clamp(camera.colorGain[2]*rgb[2]+camera.colorBias[2],0.,255.));
+                    point.sourceImage=camera.sourceImage;point.weight=static_cast<float>(score);
+                }
             }
         }
         std::vector<WeightedPoint> colored;colored.reserve(points.size());
@@ -4474,6 +6696,19 @@ void reprojectFinalRgb(const std::vector<DiskVoxelFusion::SpatialChunk>& lidarTi
     std::cout << "final-map RGB reprojection: " << stats.afterSurface << " colored; "
               << stats.mapReprojectionUnseen << " without a visible colour view; "
               << stats.mapReprojectionOccludedTests << " occluded projections rejected" << std::endl;
+}
+
+void reprojectFinalRgb(const std::vector<DiskVoxelFusion::SpatialChunk>& lidarTiles,
+                      const std::vector<DiskVoxelFusion::SpatialChunk>& rgbTiles,
+                      const std::vector<RgbMeta>& images,
+                      const std::unordered_map<std::string,std::pair<std::uint64_t,std::uint64_t>>& usage,
+                      const RgbPoseTimeline& timeline,const Calibration& calibration,
+                      const Options& options,const fs::path& scratch,
+                      ImageCache& cache,StreamingProductStats& stats) {
+    auto cameras = selectMapRgbCameras(lidarTiles, images, usage, timeline, calibration,
+                                       options, scratch, cache, stats);
+    reprojectFinalRgbWithCameras(lidarTiles, rgbTiles, cameras, calibration, options,
+                                 scratch, cache, stats, true);
 }
 
 class AtomicTextFile {
@@ -4526,7 +6761,7 @@ void refineMapRgbCameras(std::vector<MapRgbCamera>& cameras,
     const auto initial=cameras;
     if((options.rgbPhotometricRefinement||options.rgbGeometricRefinement)&&cameras.size()>=3) {
         std::uint64_t count=0;for(const auto& tile:tiles)count+=tile.count;
-        constexpr std::uint64_t limit=100000;
+        constexpr std::uint64_t limit=400000;
         const auto stride=std::max<std::uint64_t>(1,(count+limit-1)/limit);
         std::vector<Eigen::Vector3f> world;world.reserve(static_cast<std::size_t>(std::min(count,limit)));
         std::uint64_t ordinal=0;
@@ -4588,7 +6823,12 @@ void refineMapRgbCameras(std::vector<MapRgbCamera>& cameras,
             const bool readable=loadFrames(begin,end,frames);
             offline_rgb::Report report;
             if(readable) {
-                offline_rgb::Config config;config.exposure=options.rgbExposureCorrection;
+                offline_rgb::Config config;
+                config.exposure = options.rgbExposureCorrection;
+                // Keep 16-photo photometric windows exposure-only so independent
+                // 16-photo anchors cannot introduce pose steps across window boundaries;
+                // 96-photo geometric refinement below handles pose alignment.
+                config.adjustPose = !options.rgbGeometricRefinement;
                 report=offline_rgb::refine(frames,world,model,config);
             } else report.reason="missing_image_or_depth";
             ++stats.rgbRefinementWindows;
@@ -4605,7 +6845,8 @@ void refineMapRgbCameras(std::vector<MapRgbCamera>& cameras,
             std::cout<<"RGB photometric window "<<begin+1<<'-'<<end<<": "<<report.reason
                      <<"; held-out intensity "<<report.beforeMean<<" -> "<<report.afterMean<<std::endl;
         }
-        if(stats.rgbRefinementAccepted)buildMapRgbDepths(tiles,cameras,calibration,options);
+        if(stats.rgbRefinementAccepted && !options.rgbGeometricRefinement)
+            buildMapRgbDepths(tiles,cameras,calibration,options);
         // Geometric polishing follows the accepted photometric result. Failure
         // preserves that result; cumulative bounds use original LiDAR poses.
         if(options.rgbGeometricRefinement) {
@@ -4614,6 +6855,9 @@ void refineMapRgbCameras(std::vector<MapRgbCamera>& cameras,
                 std::vector<offline_rgb::Frame> frames;offline_rgb::GeometryReport report;
                 if(loadFrames(begin,end,frames)) {
                     offline_rgb::Config config;
+                    config.maxPairGap = 6;
+                    config.maxTranslation = 0.04;
+                    config.maxRotationDeg = 1.5;
                     for(std::size_t i=begin;i<end;++i)
                         config.referenceWorldToCamera.push_back(cameraFromLidar*initial[i].lidarFromWorld.cast<double>());
                     report=offline_rgb::refineGeometry(frames,world,model,config);
@@ -6219,6 +8463,16 @@ Options parseOptions(int argc, char** argv) {
         if (arg == "--surface-reconstruction-strength") {options.surface.reconstructionStrength=std::stod(next());continue;}
         if (arg == "--intensity-auto") {options.intensityAuto=true;continue;}
         if (arg == "--intensity-fixed") {options.intensityAuto=false;continue;}
+        if (arg == "--no-rgb-patch-consistency") {options.rgbPatchConsistency = false; continue;}
+        if (arg == "--rgb-patch-consistency") {options.rgbPatchConsistency = true; options.rgbMultiViewBlend = false; continue;}
+        if (arg == "--rgb-patch-size") {options.rgbPatchSize = std::stod(next()); continue;}
+        if (arg == "--no-rgb-color-harmonization") {options.rgbColorHarmonization = false; continue;}
+        if (arg == "--rgb-color-harmonization") {options.rgbColorHarmonization = true; continue;}
+        if (arg == "--no-rgb-multiview-blend") {options.rgbMultiViewBlend = false; continue;}
+        if (arg == "--rgb-multiview-blend") {options.rgbMultiViewBlend = true; options.rgbPatchConsistency = false; continue;}
+        if (arg == "--no-rgb-seam-leveling") {options.rgbSeamLeveling = false; continue;}
+        if (arg == "--rgb-seam-leveling") {options.rgbSeamLeveling = true; continue;}
+        if (arg == "--recolor-from") {options.recolorFrom = fs::absolute(next()); continue;}
         if (arg == "--output") options.output = fs::path(next());
         else if (arg == "--camera-extrinsics") options.cameraExtrinsics = fs::absolute(next());
         else if (arg == "--current-camera-extrinsics") options.currentCameraExtrinsics = true;
@@ -6591,12 +8845,14 @@ int main(int argc, char** argv) {
             int(!options.cameraExtrinsics.empty()) > 1) {
             throw std::runtime_error("choose one camera extrinsics source");
         }
+        const fs::path currentDirectory = fs::path(QCoreApplication::applicationDirPath().toStdString()) /
+            "calibration/current";
         if (options.currentCameraExtrinsics) {
-            const fs::path current = fs::path(QCoreApplication::applicationDirPath().toStdString()) /
-                "calibration/current/mid360.yaml";
+            const fs::path current = currentDirectory / "mid360.yaml";
             if (!fs::is_regular_file(current)) throw std::runtime_error("current camera extrinsics are missing");
             options.cameraExtrinsics = current;
         }
+        const fs::path fallbackCalibration = options.cameraExtrinsics.empty() ? fs::path{} : currentDirectory;
         activePreview = options.preview;
         activePreviewDir = options.previewDir;
         if (options.preview) {
@@ -6616,6 +8872,166 @@ int main(int argc, char** argv) {
         }
         const fs::path scratch = options.output.parent_path() / ".offline_fusion_cpp";
         activeScratch = scratch;
+
+        if (!options.recolorFrom.empty()) {
+            const Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics, fallbackCalibration);
+            if (calibration.fx <= 0.0 || calibration.fy <= 0.0) throw std::runtime_error("--recolor-from requires camera_pinhole.yaml");
+            const fs::path lidarPly = options.recolorFrom / "lidar_registered.ply";
+            const fs::path refinedCsv = options.recolorFrom / "rgb_refined_camera_poses.csv";
+            const fs::path rawCsv = options.recolorFrom / "camera_poses.csv";
+            if (!fs::is_regular_file(lidarPly)) {
+                throw std::runtime_error("--recolor-from missing lidar_registered.ply in " + options.recolorFrom.string());
+            }
+            const bool useRefined = fs::is_regular_file(refinedCsv);
+            const fs::path posesCsv = useRefined ? refinedCsv : rawCsv;
+            if (!fs::is_regular_file(posesCsv)) {
+                throw std::runtime_error("--recolor-from missing rgb_refined_camera_poses.csv / camera_poses.csv in " + options.recolorFrom.string());
+            }
+            std::error_code ec;
+            fs::remove_all(scratch, ec);
+            fs::create_directories(scratch);
+            // Stream binary little-endian PLY into spatial tiles.
+            std::ifstream ply(lidarPly, std::ios::binary);
+            if (!ply) throw std::runtime_error("cannot open " + lidarPly.string());
+            std::string line;
+            std::uint64_t vertexCount = 0;
+            std::size_t stride = 0;
+            bool inVertex = false;
+            auto propSize = [](const std::string& t) -> std::size_t {
+                if (t == "float" || t == "float32" || t == "int" || t == "int32" || t == "uint" || t == "uint32") return 4;
+                if (t == "double" || t == "float64") return 8;
+                if (t == "short" || t == "int16" || t == "ushort" || t == "uint16") return 2;
+                if (t == "uchar" || t == "uint8" || t == "char" || t == "int8") return 1;
+                return 0;
+            };
+            while (std::getline(ply, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line == "end_header") break;
+                std::istringstream iss(line);
+                std::string tok;
+                iss >> tok;
+                if (tok == "element") {
+                    std::string elem;
+                    iss >> elem;
+                    inVertex = (elem == "vertex");
+                    if (inVertex) iss >> vertexCount;
+                } else if (tok == "property" && inVertex) {
+                    std::string ptype;
+                    iss >> ptype;
+                    stride += propSize(ptype);
+                }
+            }
+            if (vertexCount == 0 || stride < 12) {
+                throw std::runtime_error("invalid PLY header in " + lidarPly.string());
+            }
+            std::unordered_map<VoxelKey, std::vector<WeightedPoint>, VoxelHash> buckets;
+            constexpr std::uint64_t batchPts = 262144;
+            std::vector<char> rawBuf(static_cast<std::size_t>(batchPts) * stride);
+            std::uint64_t remaining = vertexCount;
+            const double tileSize = options.denoiseTileSize;
+            while (remaining > 0) {
+                const std::uint64_t take = std::min(remaining, batchPts);
+                ply.read(rawBuf.data(), static_cast<std::streamsize>(take * stride));
+                if (!ply) throw std::runtime_error("truncated PLY data in " + lidarPly.string());
+                for (std::uint64_t i = 0; i < take; ++i) {
+                    float xyz[3];
+                    std::memcpy(xyz, rawBuf.data() + i * stride, 12);
+                    if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) continue;
+                    const VoxelKey key{static_cast<std::int64_t>(std::floor(xyz[0] / tileSize)),
+                                       static_cast<std::int64_t>(std::floor(xyz[1] / tileSize)),
+                                       static_cast<std::int64_t>(std::floor(xyz[2] / tileSize))};
+                    buckets[key].push_back({xyz[0], xyz[1], xyz[2], 0.f, 0.f, 0.f, 1});
+                }
+                remaining -= take;
+            }
+            std::vector<DiskVoxelFusion::SpatialChunk> lidarTiles;
+            lidarTiles.reserve(buckets.size());
+            std::size_t tileIdx = 0;
+            for (auto& [key, pts] : buckets) {
+                const fs::path p = scratch / ("recolor_tile_" + std::to_string(tileIdx++) + ".vxf");
+                DiskVoxelFusion::writeStandaloneChunk(p, pts);
+                lidarTiles.push_back({key, p, static_cast<std::uint64_t>(pts.size())});
+                pts.clear(); pts.shrink_to_fit();
+            }
+            std::cout << "recolor-from: loaded " << vertexCount << " LiDAR points into "
+                      << lidarTiles.size() << " tiles" << std::endl;
+            // Load cameras from CSV.
+            std::ifstream csv(posesCsv);
+            std::string header;
+            std::getline(csv, header);
+            std::vector<MapRgbCamera> cameras;
+            std::vector<double> camStampsSec;
+            std::vector<Eigen::Matrix3d> camRots;
+            ImageCache imageCache(options.imageCacheSize);
+            const Vec3d centre = -calibration.lidarToCameraR.transpose() * calibration.lidarToCameraT;
+            std::uint32_t seqId = 1;
+            while (std::getline(csv, line)) {
+                if (line.empty()) continue;
+                std::vector<std::string> cols;
+                std::string cur;
+                bool inQuotes = false;
+                for (char ch : line) {
+                    if (ch == '"') inQuotes = !inQuotes;
+                    else if (ch == ',' && !inQuotes) { cols.push_back(cur); cur.clear(); }
+                    else cur.push_back(ch);
+                }
+                cols.push_back(cur);
+                if (useRefined && cols.size() < 11) continue;
+                if (!useRefined && cols.size() < 10) continue;
+                const std::uint32_t srcId = useRefined ? static_cast<std::uint32_t>(std::stoul(cols[0])) : seqId++;
+                const fs::path imgPath = useRefined ? fs::path(cols[1]) : fs::path(cols[0]);
+                const int off = useRefined ? 2 : 3;
+                const double tx = std::stod(cols[off]), ty = std::stod(cols[off + 1]), tz = std::stod(cols[off + 2]);
+                const double qx = std::stod(cols[off + 3]), qy = std::stod(cols[off + 4]),
+                             qz = std::stod(cols[off + 5]), qw = std::stod(cols[off + 6]);
+                QImage decoded; double sharpness = 0; ImageQuality quality;
+                if (!fs::is_regular_file(imgPath) || !imageCache.get(imgPath, decoded, sharpness, &quality) ||
+                    sharpness < options.minImageSharpness ||
+                    decoded.width() != calibration.imageWidth || decoded.height() != calibration.imageHeight) continue;
+                Mat4d pose = Mat4d::Identity();
+                const Eigen::Matrix3d rot = Eigen::Quaterniond(qw, qx, qy, qz).normalized().toRotationMatrix();
+                pose.block<3, 3>(0, 0) = rot;
+                pose.block<3, 1>(0, 3) = Vec3d(tx, ty, tz);
+                MapRgbCamera cam;
+                cam.sourceImage = srcId;
+                cam.image = imgPath;
+                cam.depth = scratch / ("visibility_" + std::to_string(srcId) + ".bin");
+                cam.lidarFromWorld = pose.inverse().cast<float>();
+                cam.position = (pose.block<3, 3>(0, 0) * centre + pose.block<3, 1>(0, 3)).cast<float>();
+                cam.sharpness = sharpness;
+                cam.quality = quality;
+                if (useRefined) {
+                    cam.gain = std::stod(cols[9]);
+                    cam.bias = std::stod(cols[10]);
+                }
+                const double stampSec = useRefined ? (static_cast<double>(srcId) / 15.0)
+                                                   : (static_cast<double>(std::stoll(cols[2])) * 1e-9);
+                cameras.push_back(std::move(cam));
+                camStampsSec.push_back(stampSec);
+                camRots.push_back(rot);
+            }
+            // Compute per-camera angular-speed motionWeight (strongly downweights fast-rotating
+            // rolling-shutter frames in favour of crisp stationary/slow keyframes).
+            for (std::size_t i = 0; i < cameras.size(); ++i) {
+                if (i == 0 || i + 1 >= cameras.size()) continue;
+                const double dt = camStampsSec[i + 1] - camStampsSec[i - 1];
+                if (dt > 1e-3 && dt < 0.5) {
+                    const double speed = Eigen::AngleAxisd(camRots[i - 1].transpose() * camRots[i + 1]).angle() / dt;
+                    cameras[i].motionWeight = 1.0 / (1.0 + 25.0 * speed * speed);
+                }
+            }
+            std::cout << "recolor-from: loaded " << cameras.size() << " cameras from "
+                      << posesCsv.filename().string() << std::endl;
+            StreamingProductStats rgbStats;
+            rgbStats.rgbValidCameras = cameras.size();
+            rgbStats.rgbSelectedCameras = cameras.size();
+            reprojectFinalRgbWithCameras(lidarTiles, {}, cameras, calibration, options,
+                                         scratch, imageCache, rgbStats, !useRefined);
+            for (const auto& tile : lidarTiles) fs::remove(tile.path, ec);
+            fs::remove_all(scratch, ec);
+            std::cout << "wrote " << options.output << std::endl;
+            return 0;
+        }
 
         // A crashed run can leave the disk-backed fusion transaction almost
         // complete.  In recovery mode do not touch the source chunks until
@@ -6679,20 +9095,25 @@ int main(int argc, char** argv) {
         }
         fs::remove_all(scratch);
 
-        // Load the calibration snapshot before indexing RGB so the pairing
-        // uses precisely the same image time correction as online FAST-LIVO2.
-        Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics);
+        // Resolve capture snapshots first for legacy datasets. Raw-only
+        // captures use the workstation bundle selected by run_cpp.bat.
+        const fs::path lidarConfig = captureConfigPath(options.root, fallbackCalibration, "mid360.yaml");
+        const fs::path cameraConfig = captureConfigPath(options.root, fallbackCalibration, "camera_pinhole.yaml");
+        if (!fallbackCalibration.empty() && !options.lidarOnly && !fs::is_regular_file(cameraConfig)) {
+            throw std::runtime_error("camera_pinhole.yaml is missing from the capture and workstation calibration");
+        }
+        Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics, fallbackCalibration);
         {
             const fs::path provenance = options.output.parent_path() / "calibration_used";
             fs::create_directories(provenance);
-            fs::copy_file(options.root / "mid360.yaml", provenance / "capture_mid360.yaml",
+            fs::copy_file(lidarConfig, provenance / "capture_mid360.yaml",
                           fs::copy_options::overwrite_existing);
-            if (fs::is_regular_file(options.root / "camera_pinhole.yaml")) {
-                fs::copy_file(options.root / "camera_pinhole.yaml", provenance / "camera_pinhole.yaml",
+            if (fs::is_regular_file(cameraConfig)) {
+                fs::copy_file(cameraConfig, provenance / "camera_pinhole.yaml",
                               fs::copy_options::overwrite_existing);
             }
             const fs::path active = options.cameraExtrinsics.empty()
-                ? options.root / "mid360.yaml" : options.cameraExtrinsics;
+                ? lidarConfig : options.cameraExtrinsics;
             fs::copy_file(active, provenance / "camera_extrinsics.yaml", fs::copy_options::overwrite_existing);
             if (!options.cameraExtrinsics.empty() && fs::is_regular_file(active.parent_path() / "manifest.json")) {
                 fs::copy_file(active.parent_path() / "manifest.json", provenance / "source_manifest.json",
@@ -6702,7 +9123,8 @@ int main(int argc, char** argv) {
             AtomicTextFile record(provenance / "selection.json");
             record.stream() << "{\n  \"camera_extrinsics_source\": \"" << jsonEscaped(active.string())
                 << "\",\n  \"capture\": \"" << jsonEscaped(options.root.string())
-                << "\",\n  \"scope\": \"Rcl/Pcl only; capture intrinsics, IMU extrinsics and timing retained\"\n}\n";
+                << "\",\n  \"camera_intrinsics_source\": \"" << jsonEscaped(cameraConfig.string())
+                << "\",\n  \"lidar_config_source\": \"" << jsonEscaped(lidarConfig.string()) << "\"\n}\n";
             record.commit();
         }
         if (!std::isnan(options.imageTimeOffsetOverride)) {
@@ -7863,6 +10285,8 @@ int main(int argc, char** argv) {
                 int projected = 0;
                 bool imageRejectedForBlur = false;
                 const auto& rgbScan = rgbScans[static_cast<std::size_t>(scan.index)];
+                const auto source = rgbSourceIds.find(rgbScan.image.generic_string());
+                const auto sourceImage = source == rgbSourceIds.end() ? 0u : source->second;
                 auto geometry = motionCompensatedGeometry(raw, startPose, scanDurationNs,
                                                            rgbScan, preintegrator, calibration, options,
                                                            imageCache,
@@ -7872,19 +10296,15 @@ int main(int argc, char** argv) {
                                                            accepted[acceptedId].translationDeskewLocal,
                                                            useFastLio ? &accepted[acceptedId].lioMotion : nullptr,
                                                            useFastLio ? &fastLioConfig : nullptr,
-                                                           useFastLio ? &rgbTimeline : nullptr);
+                                                           useFastLio ? &rgbTimeline : nullptr,
+                                                           options.rgbDirectColor ? sourceImage : 0u);
                 if (imageRejectedForBlur) ++blurredImagesSkipped;
                 if (options.preview) {
                     fusionPreviewAccum.addFrame(lidarOnly);
                 }
-                if (options.rgbDirectColor && !rgbOnly.empty()) {
-                    const auto source=rgbSourceIds.find(rgbScan.image.generic_string());
-                    if(source!=rgbSourceIds.end()) for(auto& point:lidarOnly) point.sourceImage=source->second;
-                }
                 lidarFusion.addFrame(lidarOnly);
                 if (!rgbOnly.empty()) {
-                    const auto source = rgbSourceIds.find(rgbScan.image.generic_string());
-                    if (source != rgbSourceIds.end()) for (auto& point : rgbOnly) point.sourceImage = source->second;
+                    for (auto& point : rgbOnly) point.sourceImage = sourceImage;
                     totalColored += static_cast<std::uint64_t>(rgbOnly.size());
                     if (!finalRgbUsesLidar) rgbFusion.addFrame(rgbOnly);
                     auto& usage = rgbUsage[rgbScan.image.generic_string()];

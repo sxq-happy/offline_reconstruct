@@ -14,7 +14,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
-    add_compile_options(/utf-8 /W4 /EHsc /permissive-)
+    add_compile_options(/utf-8 /W4 /EHsc /permissive- /bigobj)
 endif()
 
 # This is the same dependency bundle used by D:\desk_file\point\cpp_app.
@@ -125,13 +125,15 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
     endif()
 endforeach()
 
-add_executable(rgb_geometry_audit EXCLUDE_FROM_ALL _rgb_geometry_20261114/audit.cpp rgb_refinement.cpp rgb_geometry.cpp)
-foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
-    get_target_property(value offline_reconstruct_cpp ${prop})
-    if(value)
-        set_target_properties(rgb_geometry_audit PROPERTIES ${prop} "${value}")
-    endif()
-endforeach()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_rgb_geometry_20261114/audit.cpp")
+    add_executable(rgb_geometry_audit EXCLUDE_FROM_ALL _rgb_geometry_20261114/audit.cpp rgb_refinement.cpp rgb_geometry.cpp)
+    foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
+        get_target_property(value offline_reconstruct_cpp ${prop})
+        if(value)
+            set_target_properties(rgb_geometry_audit PROPERTIES ${prop} "${value}")
+        endif()
+    endforeach()
+endif()
 
 add_executable(multi_scan_test EXCLUDE_FROM_ALL tests/multi_scan_test.cpp multi_scan_refinement.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
@@ -142,8 +144,10 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
 endforeach()
 
 # Read-only replay of the saved unfiltered first-250-scan audit.
-add_executable(replay_joint EXCLUDE_FROM_ALL _trajectory_refine_20261114/replay_joint.cpp multi_scan_refinement.cpp)
-target_include_directories(replay_joint PRIVATE "${EIGEN_INCLUDE_DIR}")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_trajectory_refine_20261114/replay_joint.cpp")
+    add_executable(replay_joint EXCLUDE_FROM_ALL _trajectory_refine_20261114/replay_joint.cpp multi_scan_refinement.cpp)
+    target_include_directories(replay_joint PRIVATE "${EIGEN_INCLUDE_DIR}")
+endif()
 
 add_executable(geometry_quality_test EXCLUDE_FROM_ALL tests/geometry_quality_test.cpp surface_fusion.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
@@ -171,13 +175,15 @@ endforeach()
 
 # Recolour an existing export through the same production colour model.
 # Registration and RGB fusion do not need to run again for display changes.
-add_executable(lidar_recolor EXCLUDE_FROM_ALL _edge_region_color_20261113/recolor.cpp segment_color.cpp)
-foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
-    get_target_property(value offline_reconstruct_cpp ${prop})
-    if(value)
-        set_target_properties(lidar_recolor PROPERTIES ${prop} "${value}")
-    endif()
-endforeach()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_edge_region_color_20261113/recolor.cpp")
+    add_executable(lidar_recolor EXCLUDE_FROM_ALL _edge_region_color_20261113/recolor.cpp segment_color.cpp)
+    foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
+        get_target_property(value offline_reconstruct_cpp ${prop})
+        if(value)
+            set_target_properties(lidar_recolor PROPERTIES ${prop} "${value}")
+        endif()
+    endforeach()
+endif()
 
 add_executable(bundle_replay EXCLUDE_FROM_ALL scripts/bundle_replay.cpp spatial_bundle.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
