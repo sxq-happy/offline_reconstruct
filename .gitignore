@@ -17,7 +17,6 @@ __pycache__/
 !/data/captures/.gitkeep
 /outputs/*
 !/outputs/.gitkeep
-/docs/ppt_*
 /offline_*/
 /capture_*/
 /glim_motion_capture_*/
@@ -62,7 +61,6 @@ __pycache__/
 
 # Local board download helper contains device credentials.
 /scripts/download_board_capture.py
-/ppt_*
 .env
 .env.*
 *.pem

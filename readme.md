@@ -22,7 +22,7 @@ offline_reconstruct/
 │                                #   └── camera_poses.csv / trajectory_se3.csv / stats.json
 ├── scripts/                     # Python 预览、标定、校验与分析脚本
 ├── tests/                       # C++ 单元测试套件
-├── docs/                        # 历史技术说明与参考文档
+├── docs/                        # 历史算法与采集说明文档
 ├── build/                       # 编译输出目录 (offline_reconstruct_cpp.exe)
 ├── CMakeLists.txt               # CMake 构建配置
 ├── run_cpp.bat                  # 一键离线重建启动脚本
