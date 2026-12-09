@@ -1,6 +1,6 @@
 // Display-only PLY rewrite: preserve every non-RGB byte, including measured
 // intensity, normals and the original geometry/order. No PCL dependency.
-#include "../intensity_color.h"
+#include "../src/intensity_color.h"
 #include <cstring>
 #include <filesystem>
 #include <fstream>

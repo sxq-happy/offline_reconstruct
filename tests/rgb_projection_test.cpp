@@ -1,7 +1,7 @@
 // Exercise the actual production projection/timeline implementation.
 #include <QTemporaryDir>
 #define main offline_application_main
-#include "../offline_reconstruct.cpp"
+#include "../src/offline_reconstruct.cpp"
 #undef main
 
 void require(bool condition, const char* message) {

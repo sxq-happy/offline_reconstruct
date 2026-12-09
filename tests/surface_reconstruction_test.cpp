@@ -1,4 +1,4 @@
-#include "../surface_fusion.h"
+#include "../src/surface_fusion.h"
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cmath>

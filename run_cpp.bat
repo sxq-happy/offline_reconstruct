@@ -10,10 +10,11 @@ rem launcher directory before parsing arguments so the preview script cannot
 rem accidentally resolve below the output directory.
 set "SCRIPT_DIR=%~dp0"
 if "%~1"=="" (
-  echo usage: run_cpp.bat CAPTURE_DIR [output.ply] [extra options]
-  echo raw captures use the workstation calibration bundle by default
-  echo add --capture-camera-extrinsics to use a capture's original calibration
-  echo live preview opens automatically; add --no-preview to disable it
+  echo usage: run_cpp.bat CAPTURE_NAME_OR_DIR [output.ply] [extra options]
+  echo   1. Put downloaded board captures under: data\captures\^<name^>
+  echo   2. Run: run_cpp.bat ^<name^> [--no-preview]
+  echo   3. Output defaults to: outputs\^<name^>\rgb_registered.ply
+  echo   Local calibration ^(calibration\current\^) is loaded automatically; board calibration files are not needed.
   exit /b 2
 )
 set "EXE=%SCRIPT_DIR%build\Release\offline_reconstruct_cpp.exe"
@@ -24,17 +25,22 @@ if not exist "%EXE%" (
 )
 set "PATH=D:\desk_file\point\tools\cpp_env\Library\bin;%PATH%"
 set "CAPTURE=%~1"
+if not exist "%CAPTURE%" if exist "%SCRIPT_DIR%data\captures\%~1" (
+  set "CAPTURE=%SCRIPT_DIR%data\captures\%~1"
+)
+for %%C in ("%CAPTURE%") do set "CAPTURE_NAME=%%~nxC"
+if "!CAPTURE_NAME!"=="" for %%C in ("%CAPTURE%\..") do set "CAPTURE_NAME=%%~nxC"
 set "SHOW_PREVIEW=1"
 set "CAMERA_EXTRINSICS_ARGS=--current-camera-extrinsics"
 set "HAS_OUTPUT=0"
 set "PREVIEW_DIR="
 set "SECOND_ARG=%~2"
 if "%~2"=="" (
-  set "OUTPUT=%~dp1reconstruction\rgb_registered.ply"
+  set "OUTPUT=%SCRIPT_DIR%outputs\!CAPTURE_NAME!\rgb_registered.ply"
 ) else if "!SECOND_ARG:~0,2!"=="--" (
   rem The output path is optional; a leading -- means the second argument
   rem is already an algorithm option.
-  set "OUTPUT=%~dp1reconstruction\rgb_registered.ply"
+  set "OUTPUT=%SCRIPT_DIR%outputs\!CAPTURE_NAME!\rgb_registered.ply"
 ) else (
   set "OUTPUT=%~2"
   set "HAS_OUTPUT=1"
@@ -102,7 +108,7 @@ if "%SHOW_PREVIEW%"=="1" (
   if not defined VIEWER_PYTHONW if exist "Z:\Anaconda\pythonw.exe" set "VIEWER_PYTHONW=Z:\Anaconda\pythonw.exe"
   >"%PREVIEW_DIR%\preview_launch.log" echo viewer_python=!VIEWER_PYTHON!
   >>"%PREVIEW_DIR%\preview_launch.log" echo viewer_pythonw=!VIEWER_PYTHONW!
-  >>"%PREVIEW_DIR%\preview_launch.log" echo preview_script=%SCRIPT_DIR%preview_viewer.py
+  >>"%PREVIEW_DIR%\preview_launch.log" echo preview_script=%SCRIPT_DIR%scripts\preview_viewer.py
   >>"%PREVIEW_DIR%\preview_launch.log" echo launched_at=%DATE% %TIME%
   rem START has special quoting rules: when both /D and a quoted executable
   rem are present it can reinterpret one of them as the window title.  Launch
@@ -113,7 +119,7 @@ if "%SHOW_PREVIEW%"=="1" (
   ) else (
     set "VIEWER_LAUNCH_EXE=!VIEWER_PYTHON!"
   )
-  set "VIEWER_SCRIPT=%SCRIPT_DIR%preview_viewer.py"
+  set "VIEWER_SCRIPT=%SCRIPT_DIR%scripts\preview_viewer.py"
   set "VIEWER_WORKDIR=%SCRIPT_DIR%"
   set "VIEWER_PREVIEW_DIR=%PREVIEW_DIR%"
   powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^

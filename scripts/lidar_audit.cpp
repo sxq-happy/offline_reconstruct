@@ -1,6 +1,6 @@
 // Exact production decoder/front end, with no image decoding or final smoothing.
 #define main offline_application_main
-#include "../offline_reconstruct.cpp"
+#include "../src/offline_reconstruct.cpp"
 #undef main
 int main(int argc,char**argv) {
     QCoreApplication app(argc,argv);std::cout<<std::unitbuf;

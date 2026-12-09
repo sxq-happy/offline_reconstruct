@@ -1,4 +1,4 @@
-#include "../segment_color.h"
+#include "../src/segment_color.h"
 #include <algorithm>
 #include <array>
 #include <cmath>

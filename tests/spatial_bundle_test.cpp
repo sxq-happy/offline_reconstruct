@@ -1,4 +1,4 @@
-#include "../spatial_bundle.h"
+#include "../src/spatial_bundle.h"
 #include <iostream>
 #include <random>
 #include <stdexcept>

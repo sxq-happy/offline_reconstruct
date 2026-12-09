@@ -1,4 +1,4 @@
-#include "../multi_scan_refinement.h"
+#include "../src/multi_scan_refinement.h"
 #include <Eigen/Geometry>
 #include <iostream>
 #include <random>

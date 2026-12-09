@@ -514,16 +514,21 @@ bool finiteVec3(const Vec3d& value) {
     return value.allFinite();
 }
 
-fs::path captureConfigPath(const fs::path& root, const fs::path& fallback, const char* filename) {
+fs::path captureConfigPath(const fs::path& root, const fs::path& fallback, const char* filename,
+                           bool preferFallback = false) {
     const fs::path captured = root / filename;
+    if (preferFallback && !fallback.empty()) {
+        const fs::path local = fallback / filename;
+        if (fs::is_regular_file(local)) return local;
+    }
     if (fs::is_regular_file(captured) || fallback.empty()) return captured;
     return fallback / filename;
 }
 
 Calibration loadCalibration(const fs::path& root, const fs::path& cameraExtrinsics = {},
-                            const fs::path& fallback = {}) {
-    const fs::path cameraPath = captureConfigPath(root, fallback, "camera_pinhole.yaml");
-    const fs::path midPath = captureConfigPath(root, fallback, "mid360.yaml");
+                            const fs::path& fallback = {}, bool preferFallback = false) {
+    const fs::path cameraPath = captureConfigPath(root, fallback, "camera_pinhole.yaml", preferFallback);
+    const fs::path midPath = captureConfigPath(root, fallback, "mid360.yaml", preferFallback);
     if (!fs::is_regular_file(midPath)) {
         throw std::runtime_error("mid360.yaml is missing; use run_cpp.bat with the workstation calibration for raw captures");
     }
@@ -8847,12 +8852,19 @@ int main(int argc, char** argv) {
         }
         const fs::path currentDirectory = fs::path(QCoreApplication::applicationDirPath().toStdString()) /
             "calibration/current";
+        // Automatically use local workstation calibration (calibration/current/) by default
+        // so captures exported from the development board do not need board-side calibration files.
+        if (!options.captureCameraExtrinsics && options.cameraExtrinsics.empty() &&
+            fs::is_regular_file(currentDirectory / "mid360.yaml")) {
+            options.currentCameraExtrinsics = true;
+        }
         if (options.currentCameraExtrinsics) {
             const fs::path current = currentDirectory / "mid360.yaml";
             if (!fs::is_regular_file(current)) throw std::runtime_error("current camera extrinsics are missing");
             options.cameraExtrinsics = current;
         }
         const fs::path fallbackCalibration = options.cameraExtrinsics.empty() ? fs::path{} : currentDirectory;
+        const bool preferLocalCalibration = options.currentCameraExtrinsics;
         activePreview = options.preview;
         activePreviewDir = options.previewDir;
         if (options.preview) {
@@ -8874,7 +8886,8 @@ int main(int argc, char** argv) {
         activeScratch = scratch;
 
         if (!options.recolorFrom.empty()) {
-            const Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics, fallbackCalibration);
+            const Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics,
+                                                            fallbackCalibration, preferLocalCalibration);
             if (calibration.fx <= 0.0 || calibration.fy <= 0.0) throw std::runtime_error("--recolor-from requires camera_pinhole.yaml");
             const fs::path lidarPly = options.recolorFrom / "lidar_registered.ply";
             const fs::path refinedCsv = options.recolorFrom / "rgb_refined_camera_poses.csv";
@@ -9097,12 +9110,12 @@ int main(int argc, char** argv) {
 
         // Resolve capture snapshots first for legacy datasets. Raw-only
         // captures use the workstation bundle selected by run_cpp.bat.
-        const fs::path lidarConfig = captureConfigPath(options.root, fallbackCalibration, "mid360.yaml");
-        const fs::path cameraConfig = captureConfigPath(options.root, fallbackCalibration, "camera_pinhole.yaml");
+        const fs::path lidarConfig = captureConfigPath(options.root, fallbackCalibration, "mid360.yaml", preferLocalCalibration);
+        const fs::path cameraConfig = captureConfigPath(options.root, fallbackCalibration, "camera_pinhole.yaml", preferLocalCalibration);
         if (!fallbackCalibration.empty() && !options.lidarOnly && !fs::is_regular_file(cameraConfig)) {
             throw std::runtime_error("camera_pinhole.yaml is missing from the capture and workstation calibration");
         }
-        Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics, fallbackCalibration);
+        Calibration calibration = loadCalibration(options.root, options.cameraExtrinsics, fallbackCalibration, preferLocalCalibration);
         {
             const fs::path provenance = options.output.parent_path() / "calibration_used";
             fs::create_directories(provenance);

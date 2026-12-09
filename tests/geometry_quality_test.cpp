@@ -1,5 +1,5 @@
-#include "../fast_lio_offline.cpp"
-#include "../surface_fusion.h"
+#include "../src/fast_lio_offline.cpp"
+#include "../src/surface_fusion.h"
 #include <iostream>
 #include <random>
 

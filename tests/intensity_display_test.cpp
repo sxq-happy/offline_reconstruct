@@ -1,4 +1,4 @@
-#include "../intensity_color.h"
+#include "../src/intensity_color.h"
 #include <iostream>
 #include <limits>
 #include <stdexcept>

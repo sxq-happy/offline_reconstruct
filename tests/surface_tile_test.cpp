@@ -1,4 +1,4 @@
-#include "../surface_fusion.h"
+#include "../src/surface_fusion.h"
 #include <fstream>
 #include <iostream>
 #include <numeric>

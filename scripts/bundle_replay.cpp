@@ -1,4 +1,4 @@
-#include "../spatial_bundle.h"
+#include "../src/spatial_bundle.h"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>

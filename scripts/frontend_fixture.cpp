@@ -1,4 +1,4 @@
-#include "../fast_lio_offline.h"
+#include "../src/fast_lio_offline.h"
 #include <Eigen/Geometry>
 #include <array>
 #include <filesystem>

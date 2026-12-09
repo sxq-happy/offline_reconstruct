@@ -1,7 +1,7 @@
 // Apply the exact production surface model to an exported cloud. The aligned
 // XYZ sidecar preserves the input vertex order, including every unchanged
 // point, so quality checks cannot select a different/easier set of returns.
-#include "../surface_fusion.h"
+#include "../src/surface_fusion.h"
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>

@@ -47,14 +47,14 @@ find_path(SQLITE3_INCLUDE_DIR sqlite3.h PATHS "${CPP_DEPS_ROOT}/include" REQUIRE
 find_library(SQLITE3_LIBRARY NAMES sqlite3 PATHS "${CPP_DEPS_ROOT}/lib" REQUIRED)
 
 add_executable(offline_reconstruct_cpp
-    offline_reconstruct.cpp
-    fast_lio_offline.cpp
-    multi_scan_refinement.cpp
-    spatial_bundle.cpp
-    rgb_refinement.cpp
-    rgb_geometry.cpp
-    surface_fusion.cpp
-    segment_color.cpp
+    src/offline_reconstruct.cpp
+    src/fast_lio_offline.cpp
+    src/multi_scan_refinement.cpp
+    src/spatial_bundle.cpp
+    src/rgb_refinement.cpp
+    src/rgb_geometry.cpp
+    src/surface_fusion.cpp
+    src/segment_color.cpp
     # Upstream BTC descriptor, compiled through the local no-ROS compatibility
     # include path below.  The upstream checkout remains under
     # _deps/btc_descriptor for attribution and auditability; only minimal
@@ -62,6 +62,7 @@ add_executable(offline_reconstruct_cpp
     _deps/btc_descriptor/src/btc.cpp)
 target_include_directories(offline_reconstruct_cpp PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/_deps/btc_standalone/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/_deps/btc_descriptor"
     "${CMAKE_CURRENT_SOURCE_DIR}/_deps/btc_descriptor/include"
@@ -90,7 +91,7 @@ add_custom_command(TARGET offline_reconstruct_cpp POST_BUILD
 
 # Focused checks use production functions, including non-zero IMU lever arms.
 add_executable(rgb_projection_test EXCLUDE_FROM_ALL
-    tests/rgb_projection_test.cpp fast_lio_offline.cpp multi_scan_refinement.cpp spatial_bundle.cpp rgb_refinement.cpp rgb_geometry.cpp surface_fusion.cpp segment_color.cpp
+    tests/rgb_projection_test.cpp src/fast_lio_offline.cpp src/multi_scan_refinement.cpp src/spatial_bundle.cpp src/rgb_refinement.cpp src/rgb_geometry.cpp src/surface_fusion.cpp src/segment_color.cpp
     _deps/btc_descriptor/src/btc.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
@@ -99,7 +100,7 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
     endif()
 endforeach()
 
-add_executable(spatial_bundle_test EXCLUDE_FROM_ALL tests/spatial_bundle_test.cpp spatial_bundle.cpp)
+add_executable(spatial_bundle_test EXCLUDE_FROM_ALL tests/spatial_bundle_test.cpp src/spatial_bundle.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -108,8 +109,8 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
 endforeach()
 
 add_executable(lidar_audit EXCLUDE_FROM_ALL scripts/lidar_audit.cpp
-    fast_lio_offline.cpp multi_scan_refinement.cpp spatial_bundle.cpp rgb_refinement.cpp
-    rgb_geometry.cpp surface_fusion.cpp segment_color.cpp _deps/btc_descriptor/src/btc.cpp)
+    src/fast_lio_offline.cpp src/multi_scan_refinement.cpp src/spatial_bundle.cpp src/rgb_refinement.cpp
+    src/rgb_geometry.cpp src/surface_fusion.cpp src/segment_color.cpp _deps/btc_descriptor/src/btc.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -117,7 +118,7 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
     endif()
 endforeach()
 
-add_executable(rgb_refinement_test EXCLUDE_FROM_ALL tests/rgb_refinement_test.cpp rgb_refinement.cpp rgb_geometry.cpp)
+add_executable(rgb_refinement_test EXCLUDE_FROM_ALL tests/rgb_refinement_test.cpp src/rgb_refinement.cpp src/rgb_geometry.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -126,7 +127,7 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
 endforeach()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_rgb_geometry_20261114/audit.cpp")
-    add_executable(rgb_geometry_audit EXCLUDE_FROM_ALL _rgb_geometry_20261114/audit.cpp rgb_refinement.cpp rgb_geometry.cpp)
+    add_executable(rgb_geometry_audit EXCLUDE_FROM_ALL _rgb_geometry_20261114/audit.cpp src/rgb_refinement.cpp src/rgb_geometry.cpp)
     foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
         get_target_property(value offline_reconstruct_cpp ${prop})
         if(value)
@@ -135,7 +136,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_rgb_geometry_20261114/audit.cpp")
     endforeach()
 endif()
 
-add_executable(multi_scan_test EXCLUDE_FROM_ALL tests/multi_scan_test.cpp multi_scan_refinement.cpp)
+add_executable(multi_scan_test EXCLUDE_FROM_ALL tests/multi_scan_test.cpp src/multi_scan_refinement.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -145,11 +146,11 @@ endforeach()
 
 # Read-only replay of the saved unfiltered first-250-scan audit.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_trajectory_refine_20261114/replay_joint.cpp")
-    add_executable(replay_joint EXCLUDE_FROM_ALL _trajectory_refine_20261114/replay_joint.cpp multi_scan_refinement.cpp)
+    add_executable(replay_joint EXCLUDE_FROM_ALL _trajectory_refine_20261114/replay_joint.cpp src/multi_scan_refinement.cpp)
     target_include_directories(replay_joint PRIVATE "${EIGEN_INCLUDE_DIR}")
 endif()
 
-add_executable(geometry_quality_test EXCLUDE_FROM_ALL tests/geometry_quality_test.cpp surface_fusion.cpp)
+add_executable(geometry_quality_test EXCLUDE_FROM_ALL tests/geometry_quality_test.cpp src/surface_fusion.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -157,7 +158,7 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
     endif()
 endforeach()
 
-add_executable(surface_tile_test EXCLUDE_FROM_ALL tests/surface_tile_test.cpp surface_fusion.cpp)
+add_executable(surface_tile_test EXCLUDE_FROM_ALL tests/surface_tile_test.cpp src/surface_fusion.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -165,7 +166,7 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
     endif()
 endforeach()
 
-add_executable(segment_color_test EXCLUDE_FROM_ALL tests/segment_color_test.cpp segment_color.cpp)
+add_executable(segment_color_test EXCLUDE_FROM_ALL tests/segment_color_test.cpp src/segment_color.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -176,7 +177,7 @@ endforeach()
 # Recolour an existing export through the same production colour model.
 # Registration and RGB fusion do not need to run again for display changes.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_edge_region_color_20261113/recolor.cpp")
-    add_executable(lidar_recolor EXCLUDE_FROM_ALL _edge_region_color_20261113/recolor.cpp segment_color.cpp)
+    add_executable(lidar_recolor EXCLUDE_FROM_ALL _edge_region_color_20261113/recolor.cpp src/segment_color.cpp)
     foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
         get_target_property(value offline_reconstruct_cpp ${prop})
         if(value)
@@ -185,7 +186,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_edge_region_color_20261113/recolor.cpp")
     endforeach()
 endif()
 
-add_executable(bundle_replay EXCLUDE_FROM_ALL scripts/bundle_replay.cpp spatial_bundle.cpp)
+add_executable(bundle_replay EXCLUDE_FROM_ALL scripts/bundle_replay.cpp src/spatial_bundle.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -194,7 +195,7 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRA
 endforeach()
 
 # Lightweight replay isolates the production front end from RGB/PCL I/O.
-add_executable(frontend_fixture EXCLUDE_FROM_ALL scripts/frontend_fixture.cpp fast_lio_offline.cpp)
+add_executable(frontend_fixture EXCLUDE_FROM_ALL scripts/frontend_fixture.cpp src/fast_lio_offline.cpp)
 target_include_directories(frontend_fixture PRIVATE "${CPP_DEPS_ROOT}/include/eigen3")
 
 # Isolated upstream BALM replay. Never linked into the production mapper.
@@ -205,7 +206,7 @@ target_compile_definitions(balm_replay PRIVATE ${PCL_DEFINITIONS})
 target_link_directories(balm_replay PRIVATE ${PCL_LIBRARY_DIRS})
 target_link_libraries(balm_replay PRIVATE ${PCL_COMMON_LIBRARIES})
 
-add_executable(surface_reconstruct EXCLUDE_FROM_ALL scripts/surface_reconstruct.cpp surface_fusion.cpp)
+add_executable(surface_reconstruct EXCLUDE_FROM_ALL scripts/surface_reconstruct.cpp src/surface_fusion.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
@@ -216,7 +217,7 @@ endforeach()
 add_executable(intensity_recolor EXCLUDE_FROM_ALL scripts/intensity_recolor.cpp)
 add_executable(intensity_display_test EXCLUDE_FROM_ALL tests/intensity_display_test.cpp)
 
-add_executable(surface_reconstruction_test EXCLUDE_FROM_ALL tests/surface_reconstruction_test.cpp surface_fusion.cpp)
+add_executable(surface_reconstruction_test EXCLUDE_FROM_ALL tests/surface_reconstruction_test.cpp src/surface_fusion.cpp)
 foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value offline_reconstruct_cpp ${prop})
     if(value)
